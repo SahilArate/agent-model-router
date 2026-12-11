@@ -1,355 +1,453 @@
-# Technical reference
+# TECHNICAL.md: architecture, data and operations
 
-How the system is built, how each part behaves, and how it was evaluated. For the reasoning behind the design, see [LOGIC.md](LOGIC.md). For an overview, see the [README](../README.md).
+## 1. Stack
 
-## Contents
-
-1. [Stack and why](#1-stack-and-why)
-2. [Module guide](#2-module-guide)
-3. [Core algorithms](#3-core-algorithms)
-4. [Execution model](#4-execution-model)
-5. [API contract](#5-api-contract)
-6. [Evaluation methodology](#6-evaluation-methodology)
-7. [Testing](#7-testing)
-8. [Configuration, security and privacy](#8-configuration-security-and-privacy)
-9. [Failure behaviour](#9-failure-behaviour)
-10. [Known limitations](#10-known-limitations)
-11. [Extending the system](#11-extending-the-system)
-
----
-
-## 1. Stack and why
-
-| Concern | Choice | Reason |
+| Layer | Choice | Reason |
 |---|---|---|
-| Language | Python 3.11 | Strong typing support, `StrEnum`, mature async. The workload is I/O-bound (waiting on providers) so Python is not a bottleneck |
-| API | FastAPI + uvicorn | Async handlers, automatic OpenAPI docs at `/docs`, tight Pydantic integration |
-| Models and validation | Pydantic v2, pydantic-settings | Request/response contracts, typed settings, secrets held as `SecretStr` |
-| Provider access | LiteLLM (imported lazily) | One call shape across OpenAI, Anthropic and Gemini. Lazy import keeps offline runs and tests free of provider dependencies |
-| Statistics | Implemented in the repository (`beta.py`, `stats.py`) | No scientific stack required at runtime, and every number in the report can be audited in a few dozen lines |
-| Tests | pytest, pytest-asyncio (auto mode) | Async executor and API tests without boilerplate |
-| Lint and format | ruff (line length 100; rules E, F, I, UP, B) | One fast tool for lint, import order and formatting |
-| Frontend | React 18, TypeScript (strict), Vite | Typed contract mirroring the API schemas |
-| Graph view | React Flow (`@xyflow/react`) | Purpose-built node/edge rendering with selection |
-| Charts | Plain SVG and CSS | The cost-quality chart and bars need no charting dependency |
+| Language | Python 3.11 | Matches the JD |
+| Models | Pydantic v2 | Validation at every boundary |
+| Cloud SDK | boto3 (AWS) | GCP and Azure sit behind interfaces |
+| AWS testing | moto | Fake AWS, no account needed |
+| Database | PostgreSQL 16 locally, Neon in the hosted demo | JSONB, `DISTINCT ON`, time zones |
+| ORM and migrations | SQLAlchemy 2, Alembic | Typed tables, versioned schema |
+| API | FastAPI | Typed responses, generated docs |
+| LLM client | `openai` package pointed at Groq | One interface, swappable provider |
+| Frontend | Next.js (App Router), TypeScript, Tailwind | Matches the JD |
+| Hosting | Vercel (frontend), Render (API), Neon (database) | Free tiers, read-only demo |
+| Tests | pytest | Unit, integration against Postgres, API |
+| Packaging | `pyproject.toml`, `src/` layout | Tests run against the installed package |
 
-Dependency versions in the frontend are pinned exactly in `package.json` and `package-lock.json` for reproducible installs.
+## 2. System architecture
 
-## 2. Module guide
+```mermaid
+flowchart TB
+    subgraph Clients
+        UI["Next.js dashboard"]
+        CLI["CLI: python -m ai_discovery"]
+    end
+    subgraph Service
+        API["FastAPI"]
+        PIPE["Pipeline"]
+    end
+    subgraph Sources
+        AWS["AWS: boto3 or moto"]
+        GCP["GCP: GCPApi interface"]
+        AZ["Azure: AzureApi interface"]
+        CAT["Catalogs: aws.yaml gcp.yaml azure.yaml"]
+        REG["Approved register YAML"]
+    end
+    subgraph Intelligence
+        RULES["Rules and classifier"]
+        INSP["Inspector agent"]
+        ROUT["LLMRouter"]
+        GROQ["Groq API"]
+    end
+    DB[("PostgreSQL")]
 
-```
-backend/app/
-├── core/
-│   ├── config.py        Settings (env-driven), cached get_settings(); API keys held as SecretStr
-│   ├── logging.py       One named stdout handler, idempotent configuration
-│   └── types.py         Tier, RiskLevel, AgentRole, TaskCategory
-├── registry/
-│   ├── models.py        ModelProfile: prices per million tokens, cached-input price, context window,
-│   │                    capability flags, privacy approval, enabled flag. cost() computes a call's price
-│   ├── models.json      The catalog. Three simulated models enabled, real models listed but disabled
-│   ├── catalog.py       ModelCatalog: load, get, all(enabled_only), by_tier
-│   ├── beta.py          beta_cdf and beta_ppf (continued fraction plus bisection)
-│   └── capability.py    CapabilityRegistry: record outcomes, estimate lower bounds, save/load JSON
-├── router/
-│   ├── request.py       RoutingRequest: agent, task type, risk, token counts, constraints
-│   ├── constraints.py   Stage A hard constraints with a reason for every rejection
-│   ├── policy.py        RoutingPolicy: risk floors, expected output fraction, verify cost, escalations
-│   ├── cascade.py       Expected-cost maths and the cascade-versus-direct test
-│   ├── decision.py      RoutingDecision, Candidate, RoutingMode (the explanation object)
-│   └── engine.py        ModelRouter: stages A, B, C
-├── llm/
-│   ├── types.py         ChatMessage, LLMResult (text, tokens, latency, cost)
-│   ├── backends.py      MockBackend, LiteLLMBackend, DispatchBackend, token estimate
-│   ├── client.py        LLMClient: timeout, error wrapping, cost computation
-│   ├── errors.py        LLMError hierarchy
-│   └── simulated.py     Deterministic simulated responder for demos and API tests
-├── verification/
-│   ├── types.py         CheckStatus (pass, fail, error), CheckResult, VerificationReport
-│   ├── checks.py        SchemaCheck (JSON plus Pydantic), RuleCheck (non-empty, contains, regex, length)
-│   ├── judge.py         pick_judge, JudgeCheck (LLM-as-judge, fails closed), estimated_judge_cost
-│   ├── pipeline.py      Cheapest-first pipeline that stops at the first non-pass
-│   └── outcome.py       Action (accept, escalate, abstain) and decide()
-├── workflow/
-│   ├── budget.py        Budget: cost cap and call cap
-│   ├── spec.py          CallSpec and RunOptions
-│   ├── trace.py         AttemptTrace, CallTrace, WorkflowResult
-│   ├── executor.py      RoutedExecutor: the bounded route, generate, verify loop
-│   └── runner.py        MultiAgentWorkflow: planner, workers, synthesizer
-├── agents/              Prompt and verifier definitions for planner, worker, synthesizer
-├── api/                 routes, schemas, serializers, services, application factory
-├── benchmark/           tasks, grading, simulated world, verifiers, runner, statistics, CLI
-└── profiling/           limiter, runner (live profiling), guarded client, trace, CLIs
+    UI --> API
+    CLI --> PIPE
+    API --> DB
+    PIPE --> AWS
+    PIPE --> GCP
+    PIPE --> AZ
+    PIPE --> CAT
+    PIPE --> REG
+    PIPE --> RULES
+    RULES --> INSP
+    INSP --> ROUT
+    ROUT --> GROQ
+    PIPE --> DB
 ```
 
-Two rules keep the structure honest. Dependencies point downward: the router knows nothing about the API, and the registry knows nothing about the router. And only `RoutedExecutor` calls a model for the workflow, so a call cannot skip routing, verification or budgeting.
+Dependency direction: collectors, detection, governance and the LLM layer do not import the database.
+Only `pipeline/scan.py` and `api/main.py` touch it.
 
-## 3. Core algorithms
+## 3. Module map
 
-### 3.1 Capability estimation
-
-For each key `(model, agent role, task category)` the registry stores a success count `s` and failure count `f`. The posterior for the true success rate is `Beta(1 + s, 1 + f)` (a uniform prior). The router reads:
-
-- `lower_bound`: the 5th percentile of that Beta distribution
-- `mean`: `(1 + s) / (2 + s + f)`
-- `sufficient_evidence`: `s + f ≥ 10`
-
-`beta_cdf` uses the regularised incomplete beta function evaluated by a continued fraction. `beta_ppf` inverts it by bisection. Both are tested against reference values from SciPy (for example, 9 successes in 10 trials gives a lower bound of about 0.64, while 170 in 200 gives about 0.80).
-
-A model is **qualified** for a call when it has sufficient evidence *and* `lower_bound ≥ floor(risk)`, where the floor is 0.80 (low), 0.90 (medium) or 0.95 (high). Because 0.95 is high for a lower bound, a model needs a long clean record to be proven for high-risk work. When none is, high-risk calls use the strongest eligible model with an independent judge.
-
-### 3.2 Hard constraints (Stage A)
-
-A model is rejected, with a recorded reason, when it is disabled, outside the provider allow-list, not approved for sensitive data while the call contains it, too small for `input_tokens + max_output_tokens`, missing tool or structured-output support when needed, or when its **worst-case** cost (no cache hits, full output allowance) exceeds the call's cap. If every model is rejected, the call abstains with all reasons, and no model is invoked.
-
-### 3.3 Selection (Stage B)
-
-```
-qualified = [c for c in candidates if c.qualified]
-if qualified:        pick min by (expected cost, -lower bound, id)            -> PROVEN
-elif risk is LOW:    pick the cheapest eligible                               -> CHEAP_FIRST
-else:                pick the strongest eligible                              -> STRONGEST
-```
-
-Expected cost uses the request's token estimate and `expected_output_fraction × max_output_tokens`.
-
-### 3.4 Escalation path and cascade test (Stage C)
-
-The escalation path holds one model per higher tier, in tier order, the cheapest within each tier, capped by `max_escalations` (default 2). For `CHEAP_FIRST`, the router then tests whether starting cheap is worth it:
-
-```
-cascade = c_cheap + c_verify + P(escalate) · (c_strong + c_verify)
-direct  = c_strong + c_verify
-```
-
-with `P(escalate) = 1 − mean` for the cheap model. If `cascade ≥ direct`, the cheap model is skipped and the decision becomes `DIRECT_UPGRADE`, with the reason recorded.
-
-### 3.5 Verification and outcome
-
-The pipeline runs checks in order and stops at the first result that is not `pass`. Statuses are `pass`, `fail` (the output is bad) and `error` (the check itself could not run). `decide()` then returns:
-
-| Report | Action |
-|---|---|
-| All pass | Accept |
-| Contains an `error` | Abstain, because the output is unverified rather than known bad |
-| Fail and a fallback remains | Escalate to the next model, carrying the failure evidence |
-| Fail and no fallback | Abstain |
-
-The judge is chosen by `pick_judge`. A configured judge (the `JUDGE_MODEL` setting or `judge_model` on the request) wins when it is enabled and is not the worker; otherwise the cheapest enabled model from a different provider is used, and a same-provider judge is allowed but flagged as weaker. It is never the worker itself. A configured judge is also removed from the routing pool, so it never writes answers. Each judge verdict carries the judge's id and whether it was independent, and these appear in the trace.
-
-The verifier factory builds two pipelines per call: deterministic checks only, and deterministic checks plus the judge. The executor picks the judged one when the router sets `requires_independent_verifier`, which is true whenever risk is above low **or** the chosen model is not proven (mode other than PROVEN). Before this rule, a low-risk call to an unproven model ran only free checks, so a plausible wrong answer was accepted and a configured judge had no effect. Now the cascade is priced with what one judge call really costs (`estimated_judge_cost`), not zero.
-
-## 4. Execution model
-
-### 4.1 The executor loop
-
-```
-route(request) -> decision                      (abstain if no eligible model)
-loop:
-    if budget exhausted:                  abstain
-    result = client.complete(model, messages)
-        on provider error: take next fallback, or abstain if none
-    charge budget for generation
-    report = pipeline.verify(...)
-    charge budget for verification
-    outcome = decide(report, fallbacks)
-    accept | abstain | escalate (rebuild messages with the failed answer and the evidence)
-```
-
-Termination is guaranteed: every pass consumes one model from a finite fallback list, and the budget is checked before every call. A single call can overshoot the cost cap by its own cost, which is documented rather than hidden.
-
-### 4.2 The workflow
-
-1. The planner returns JSON steps, validated by a schema check. A failure escalates like any other call.
-2. Workers run one per step, sequentially. Each receives the task, its step, and earlier results **compressed** to 400 characters each, so context does not grow with every hop.
-3. The synthesizer assembles the final answer.
-4. If any agent abstains, the workflow stops and reports where. It never builds on an unverified result.
-
-Every call is recorded as a `CallTrace` (decision, attempts, checks, costs, final action), and the whole run as a `WorkflowResult`. These traces feed the API and dashboard unchanged.
-
-### 4.3 Cost accounting
-
-`LLMClient` computes cost from measured token usage and the model's price, accounting for cached input tokens. Verification cost is charged to the same budget. Every strategy in the benchmark is costed by the same code path, so comparisons are like for like.
-
-## 5. API contract
-
-`POST /run`
-
-```json
-{
-  "task": "Summarise the key obligations in a 12-page supplier contract.",
-  "mode": "mock",
-  "risk": "medium",
-  "category": "summarization",
-  "contains_sensitive_data": false,
-  "max_cost_usd": 0.5,
-  "max_calls": 20,
-  "max_steps": 3
-}
-```
-
-Constraints: `task` 1 to 4000 characters, `max_cost_usd` in (0, 10], `max_calls` 1 to 50, `max_steps` 1 to 6. `mode` is `mock` (simulated models, free) or `live` (real providers). `live` returns **409** when no live model is enabled, with a message saying why.
-
-The response contains `completed`, `final_answer`, `abstained_at`, total cost and latency, the budget used, and `traces`. Each trace has the agent, task type, risk, final action, reason, output, and:
-
-- `routing`: chosen model, mode (`proven`, `cheap_first`, `direct_upgrade`, `strongest`), written reason, quality floor, fallback list, whether an independent verifier was required, **every candidate** (tier, expected cost, mean, lower bound, sample size, qualified) and the models rejected by hard constraints with reasons
-- `attempts`: per attempt model, tokens, latency, generation and verification cost, action, error, and each check's name, status, detail and cost
-
-Other endpoints: `GET /health`, `GET /models` (including disabled models), `GET /benchmark` (404 with an instruction if no run exists). Interactive documentation is generated at `/docs`. CORS allows the local dev origins `http://localhost:5173` and `http://127.0.0.1:5173`.
-
-The TypeScript types in `frontend/src/types.ts` mirror `backend/app/api/schemas.py`.
-
-## 6. Evaluation methodology
-
-The central principle is *measure first, claim second*. The benchmark is designed so that it can show the router losing.
-
-### 6.1 Tasks
-
-1,000 tasks generated deterministically from a seed, spread evenly across five categories and three difficulties, each with an exact expected answer, so no judge is needed to grade:
-
-| Category | Task | Difficulty control |
+| Package | Key files | Responsibility |
 |---|---|---|
-| Extraction | Read the total due from an invoice | Number of distractor amounts |
-| Reasoning | Multi-step arithmetic story | Number of steps (2, 3, 5) |
-| Coding | Evaluate a Python expression | Expression complexity |
-| Summarization | Find the most frequent word | Margin between top counts |
-| Tool use | Emit a correct JSON tool call | Number and type of arguments |
+| `catalog` | `*.yaml`, `loader.py` | Versioned list of services, API calls, signals. `read_operations()` feeds the IAM policy |
+| `collectors` | `base.py`, `aws.py`, `gcp.py`, `azure.py`, `usage_aws.py`, `owner_hints_aws.py` | List resources, record coverage, drop secret values |
+| `models` | `resource.py`, `evidence.py`, `finding.py`, `coverage.py`, `enums.py` | Shared shapes and vocabulary |
+| `detection` | `rules.py`, `classifier.py`, `correlate.py` | Evidence, verdict, secret linking |
+| `enrichment` | `owner.py`, `usage.py` | Owner and activity |
+| `governance` | `register.py`, `shadow.py` | Register matching, approval, risk |
+| `llm` | `types.py`, `providers.py`, `router.py`, `factory.py`, `report.py` | Provider interface, routing, cost report |
+| `agents` | `inspector.py` | LLM second opinion with strict output |
+| `pipeline` | `scan.py` | Orchestration, one transaction per scan, gap messages |
+| `db` | `base.py`, `session.py`, `tables.py` | Schema and sessions |
+| `api` | `main.py` | HTTP endpoints, CORS, read-only demo switch |
+| `evals` | `ground_truth.py`, `scoring.py` | Labelled data and metrics |
+| `security` | `iam_policy.py` | IAM policy generated from the catalog |
+| `demo` | `fake_account.py`, `fixture_apis.py` | Demo data |
+| `cli.py` | | Scan command, account verification, summary output |
 
-Each task also carries a risk level (70% low, 20% medium, 10% high) and a list of *plausible wrong answers*, which a simulated model can return to model confident mistakes. Prompts are unique, and grading is exact (numeric tolerance 0.005, case-insensitive word, structural JSON equality).
+## 4. Core contracts
 
-### 6.2 Simulated world
+### Collector
 
-Each model answers correctly with a probability that depends on category and difficulty (for example, the small model is 98% on easy extraction and 15% on hard coding, the frontier model never below 90%). When wrong, the answer is either malformed (cheap checks catch it) or well-formed but incorrect (only a judge could catch it), in model-specific proportions. Randomness is a hash of seed, model, task and conversation length, so:
-
-- runs are exactly reproducible,
-- an escalated retry (longer conversation) gets a fresh draw,
-- two strategies that call the same model on the same task see the same draw, which makes comparisons properly paired.
-
-The judge is also simulated: it catches a wrong answer with probability 0.85 and wrongly rejects a correct one with probability 0.03, at the price of a mid-tier call. These are stated assumptions, and the CLI sweeps them (section 6.5).
-
-Latency is computed from a simple per-model table (time to first token plus tokens per second). It is illustrative and not measured.
-
-### 6.3 Strategies compared
-
-| Strategy | Definition |
-|---|---|
-| `fixed_cheap` | Every call to the cheapest model, no verification |
-| `fixed_strongest` | Every call to the strongest model, no verification |
-| `complexity_only` | Route by prompt length (terciles learned on train) to small, mid or strongest, no verification. A proxy for complexity-based routers |
-| `router_cold_start` | The full router with an empty registry: cautious cascade with verification |
-| `router_learned` | The full router with profiles learned on the train split |
-
-The router strategies run through the real `RoutedExecutor`, with the verification pipeline applied to every call (stricter than the live workflow, which uses deterministic checks only at low risk).
-
-### 6.4 Protocol and statistics
-
-1. **Split.** 40% train, 20% validation, 40% test, stratified by category and difficulty.
-2. **Profile.** Every model answers each train task once; ground-truth correctness (without any judge) feeds the registry. Profiling uses a different random seed from evaluation.
-3. **Tune.** The low-risk floor is chosen from `{0.6, 0.7, 0.8, 0.9}` on the **validation** split only: the cheapest cost per success among floors that reach a 0.93 success target. The result was 0.6.
-4. **Evaluate.** Every strategy runs once on the **held-out test** split (415 tasks), 5 repeats with different random draws.
-
-Reported metrics: success rate (accepted and correct) with a Wilson 95% interval, cost per successful task, mean latency, escalation rate, abstain rate, and **false-acceptance rate** (accepted answers that were wrong).
-
-Significance, always paired on the same tasks:
-
-- **Exact McNemar test** on the discordant pairs, using repeat 0 only so each task is one independent pair.
-- **Paired bootstrap** (2,000 resamples) over *tasks*, keeping all repeats of a task together, for confidence intervals on the success difference and the cost-per-success difference.
-
-### 6.5 Sensitivity analysis
-
-Because the judge dominates the cost of verification, the CLI reruns the benchmark under four judge settings (mid-tier judge catching 85% and 60%, cheap judge catching 70% and 50%) and reports success, false acceptance and saving against the strongest model for each. The saving ranged from −3.2% to +48.7%, which is why the judge is treated as a measured component rather than an assumed one.
-
-### 6.6 Reproducing
-
-```
-cd backend
-python -m app.benchmark.cli                 # about 45 seconds
-python -m app.benchmark.cli --tasks 400 --repeats 3 --no-sensitivity   # quick run
+```python
+class BaseCollector(ABC):
+    provider: CloudProvider
+    def collect(self, scope: ScanScope) -> CollectionResult: ...          # required
+    def read_usage(self, resource) -> int | None: ...                     # optional
+    def find_creator(self, resource) -> str | None: ...                   # optional
 ```
 
-Outputs are written to `data/benchmark_results.json` and `data/capability_profiles.json` at the repository root. The API loads them at start-up: the simulated profiles route simulated runs, and `GET /benchmark` serves the results to the dashboard.
+`CollectionResult` holds `resources` and `coverage` together, so a collector cannot return resources
+without saying what it could not see. A failure in one service must not stop the others.
 
-### 6.6 Measuring real models
+### Usage reader (AWS)
 
-The `app/profiling` package replaces assumptions with measurements for real models.
+`read_invocation_count` calls `cloudwatch:ListMetrics` for the resource, then `GetMetricStatistics` for each
+returned dimension set and sums them. It returns `None` when no metric exists, when the call fails, or when
+the resource type has no invocation metric. It returns `0` only when a metric exists and shows nothing.
 
-- **Profiler** (`python -m app.profiling.cli`). Generates the benchmark tasks, sends each to every chosen model, normalises the reply (reasoning tags, code fences and whitespace only; extra words still count as wrong), and grades it against the known answer. Results become worker-role Beta profiles in `data/live_capability_profiles.json`, plus a report with per-category and per-difficulty rates and Wilson intervals. Each call is appended to a JSON-lines log, so an interrupted run resumes and the same task is never measured twice.
-- **Safety on free tiers.** A per-provider sliding window limits requests and tokens per minute, with defaults below published limits. A guard caps notional spend and call count. Transient errors (rate limits, overload) are retried with backoff and are **not** recorded as model failures; a rejected key or unknown model id stops that model at once with the provider's message. A dry run prints the estimated cost, calls and time and checks which keys are missing.
-- **Trace** (`python -m app.profiling.trace_cli`). Runs the real router, verifier and a dedicated judge on tasks the profiler did not use. A recording client keeps every reply, so each attempt, including ones the judge rejected, is graded against ground truth. The summary reports success, escalation rate, wrong-but-accepted answers, and the judge's measured catch rate and false-reject rate with intervals. This is the evidence for how good the judge actually is.
-- **Live registry.** Live-mode runs on the API use `live_capability_profiles.json` only. Simulated skill numbers never route real calls.
+### Field mapping across clouds
 
-- **Judge comparison** (`python -m app.profiling.judge_cli`). Gives each judge the same items (every task with its correct answer and one plausible wrong answer) and reports catch rate and false-reject rate with Wilson intervals, per task type. No judge grades its own answer.
-- **Trace options.** `--categories` focuses a run on some task types, `--label` keeps output files apart, `--max-tokens` sets the reply budget (reasoning models can use it all and return nothing; truncated replies are flagged per attempt), and the output prints each worker's no-judge cost per success from the profiling run as a baseline.
+| Concept | AWS | GCP | Azure |
+|---|---|---|---|
+| Account in `ScanScope` | account id | project id | subscription id |
+| Native id | ARN | resource path | ARM resource id |
+| Tags | tags | labels | tags |
+| Env var names | Lambda environment keys | Cloud Run env names | Web app setting names |
+| AI service | SageMaker | Vertex AI | Cognitive Services, ML workspace |
+| GPU hint | `g5`, `p4d` | `a2`, `g2` | `Standard_NC*` |
+| Secret names | Secrets Manager | Secret Manager (`global`) | Key Vault (dashed names) |
 
-Limits of the measurement: one task generator with exact-answer tasks, profiles per category and worker role only, results valid for the date and model versions measured.
+### LLM provider
 
-## 7. Testing
+```python
+class LLMProvider(ABC):
+    def complete(self, request: LLMRequest, model_name: str) -> LLMResponse: ...
+```
 
-More than 160 automated tests run in a few seconds with no network access.
+The router only knows this interface. Tests use a fake. Swapping Groq for another provider means
+one new class.
 
-| Area | What is checked |
+## 5. Data model
+
+```mermaid
+erDiagram
+    scan_runs ||--o{ asset_observations : contains
+    scan_runs ||--o{ scan_scope_results : covers
+    scan_runs ||--o{ llm_calls : logs
+    ai_assets ||--o{ asset_observations : observed_as
+    ai_assets ||--o{ governance_reviews : reviewed_as
+    asset_observations ||--o{ evidence_records : supported_by
+    asset_observations ||--o{ governance_reviews : refers_to
+
+    ai_assets {
+        string asset_key PK
+        string provider
+        string account_id
+        string native_id
+        string name
+        datetime first_seen
+        datetime last_seen
+    }
+    asset_observations {
+        string observation_id PK
+        string asset_key FK
+        string scan_id FK
+        string ai_verdict
+        string activity_status
+        string approval_status
+        string risk_tier
+        string owner
+        string owner_source
+        int usage_count
+        int usage_window_days
+        string decided_by
+        float llm_confidence
+        bool review_required
+        jsonb missing_evidence
+    }
+    evidence_records {
+        string evidence_id PK
+        string observation_id FK
+        string evidence_type
+        string strength
+        string source
+        text detail
+    }
+    governance_reviews {
+        string review_id PK
+        string asset_key FK
+        string status
+        string reviewer
+        text reason
+    }
+    scan_runs {
+        string scan_id PK
+        string scan_mode
+        string status
+        int resources_seen
+    }
+    scan_scope_results {
+        string scope_result_id PK
+        string scan_id FK
+        string provider
+        string region
+        string service
+        string status
+        jsonb errors
+    }
+    llm_calls {
+        string call_id PK
+        string scan_id FK
+        string tier
+        string model_name
+        float cost_usd
+        string outcome
+    }
+```
+
+| Table | Written | Never |
+|---|---|---|
+| `ai_assets` | Upserted: `last_seen` moves, `first_seen` is kept | Deleted |
+| `asset_observations` | Inserted once per asset per scan | Updated |
+| `evidence_records` | Inserted with their observation | Updated |
+| `governance_reviews` | Inserted per decision | Updated |
+| `scan_scope_results`, `llm_calls` | Inserted per scan | Updated |
+
+The asset key is `provider:native_id`, stable across scans, so "new" and "missing" can be derived.
+
+## 6. Scan sequence
+
+```mermaid
+sequenceDiagram
+    participant C as CLI
+    participant S as STS (live only)
+    participant P as Pipeline
+    participant K as Collector
+    participant R as Rules
+    participant I as Inspector
+    participant D as Postgres
+    C->>S: get_caller_identity
+    S-->>C: account id (must equal --account-id)
+    C->>P: run_scan_targets(targets, register, router)
+    P->>D: INSERT scan_runs
+    loop each target
+        P->>K: collect(scope)
+        K-->>P: resources and coverage
+        P->>R: link_secrets, gather_evidence, classify
+        opt ambiguous and router present
+            P->>I: inspect(resource, finding)
+            I-->>P: revised finding or original
+        end
+        P->>K: read_usage, find_creator
+        P->>D: INSERT observations, evidence, coverage
+    end
+    P->>D: INSERT llm_calls
+    P->>D: COMMIT
+    P-->>C: summary with gap messages
+```
+
+## 7. API reference
+
+| Endpoint | Returns |
 |---|---|
-| Statistics | Beta CDF and quantiles against reference values; Wilson interval; McNemar exact values; bootstrap detects a clear winner |
-| Registry | Counting, lower bound ordering (a lucky small sample does not beat solid evidence), persistence round trip |
-| Constraints and router | Each hard constraint and its message; each routing mode; escalation path; cascade skipped when it would lose; determinism |
-| Cascade maths | Expected cost formula and break-even |
-| LLM client | Token and cost computation, cached-token clamping, timeout, error wrapping, provider dispatch |
-| Verification | Schema, rule checks, judge pass and fail with cost, fenced JSON, fail-closed on unparseable or failed judge, pipeline short-circuit |
-| Executor | Accept, escalate with evidence, bounded loop, provider failure fallback, budget exhaustion, unverifiable output abstains, no eligible model |
-| Workflow | Happy path with cost accounting, planner failure then recovery, abstention stops the run, budget stops runaway calls, risk-dependent judge, context compression |
-| API | Health, models, run, validation errors, live-mode 409, benchmark endpoint with and without data |
-| Profiling | Sliding-window limiter, answer normalisation, resume without new calls, transient errors retried and not counted as failures, fatal errors told apart from rate limits, call and cost caps, truncation flagged |
-| Live trace | Judge sends a wrong cheap answer back and the stronger model fixes it, free check catches malformed answers, a blind judge lets errors through, judge confusion counts, resume, held-out tasks only |
-| Benchmark | Deterministic tasks, expected answers grade correct and wrong ones do not, disjoint complete splits, reproducible runs, sensible ordering of strategies, profiles learned from train only, JSON-safe output |
+| `GET /health` | `{"status": "ok"}` after a `select 1` |
+| `GET /inventory` | Latest observation per asset, from the latest scan. `?include_missing=true` includes older assets |
+| `GET /assets/{asset_key:path}` | Asset with every observation, newest first, with evidence. 404 if unknown |
+| `GET /coverage/latest` | Scope table, counts of complete and gap scopes. 404 if no scans |
+| `GET /changes` | New and missing assets, with a note about why missing is not deletion |
+| `GET /reviews/queue` | Assets whose latest observation needs a person and whose review is pending or escalated |
+| `POST /reviews` | Body: `asset_key`, `decision` (`approve` or `escalate`), `reviewer`, `reason`. 201, 403 when `DEMO_READ_ONLY=true`, 404 for unknown asset, 422 for blank text |
+| `GET /reviews/history` | All decisions for one asset |
+| `GET /llm/cost` | Calls per tier, escalations, outcomes, actual and estimated costs |
 
-Run with `pytest -q` from `backend/`. Static checks: `ruff check .` and, for the frontend, `npm run typecheck`.
+CORS allows the origins in `ALLOWED_ORIGINS` (default `localhost:3000` and `127.0.0.1:3000`), for GET and POST only.
 
-## 8. Configuration, security and privacy
+## 8. Frontend
 
-- Settings are read from the environment or `backend/.env`: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `JUDGE_MODEL`, `CORS_ORIGINS`, `LOG_LEVEL`, `ENVIRONMENT`. Keys are `SecretStr` and never logged or returned by the API (`/health` lists only provider *names*).
-- Sensitive data is a first-class routing input. When a call is flagged, only models marked `approved_for_sensitive_data` are eligible, enforced in Stage A before any cost reasoning.
-- The `.env` file and key material must stay out of version control.
-- The API currently has no authentication and is intended to run locally or behind a gateway. CORS is limited to the local development origins.
-- The `/run` endpoint bounds work per request (cost, calls, steps, input length) to prevent runaway spend.
+| Route | Rendering | Data |
+|---|---|---|
+| `/` | Server component | `/inventory` |
+| `/asset?key=` | Server component | `/assets/...`, `/reviews/history` |
+| `/review` | Server page plus client form | `/reviews/queue`, `POST /reviews` |
+| `/coverage` | Server component | `/coverage/latest` |
+| `/changes` | Server component | `/changes` |
+| `/costs` | Server component | `/llm/cost` |
 
-## 9. Failure behaviour
+`src/lib/api.ts` holds hand-written types that mirror the response models. Resource names are untrusted text,
+and React escapes text, so `dangerouslySetInnerHTML` is never used. A banner on every page says the data is simulated.
 
-| Situation | Behaviour |
+## 9. Security
+
+| Control | Where |
 |---|---|
-| No model satisfies the hard constraints | The call abstains with every rejection reason; no model is invoked |
-| Provider error or timeout | Falls back to the next model in the path; abstains if none remains |
-| Output fails verification | Escalates with the failure evidence; abstains when nothing stronger remains |
-| Judge unavailable or unparseable | Treated as unverified and the call abstains; never counted as a pass |
-| Budget reached | The next call is not made and the workflow abstains with that reason |
-| An agent abstains | The workflow stops at that agent and reports it |
-| Live mode with no enabled real model | `409` with instructions |
-| Live mode with an enabled model whose provider key is missing | `409` naming the variable to set; nothing is called |
-| Requested judge unknown or not usable in that mode | `422` listing the available models |
-| Provider rate limit or overload during profiling | Retried with backoff; not counted as a model failure; the model stops after repeated consecutive errors and the run can resume |
-| Benchmark results missing | `404` with the command to create them |
-| New or rarely seen task type | Counts as unproven; low risk starts cheap with verification, higher risk uses the strongest model |
+| Read-only access, policy generated from the catalog | `security/iam_policy.py`, `docs/aws-readonly-policy.json` |
+| Policy includes `cloudwatch:ListMetrics` for the usage reader | `SUPPORTING_ACTIONS` |
+| Explicit deny on secret values (`GetSecretValue`, SSM parameter reads) | same |
+| A test fails if the committed policy drifts from the catalog | `tests/test_iam_policy.py` |
+| Live scans verify the credentials' account before collecting | `cli.py` |
+| Env var and setting values dropped inside the collector | `collectors/*.py` |
+| Tests search outputs and the database for planted secret values | `test_aws_collector`, `test_pipeline`, `test_api` |
+| Untrusted text defence for the LLM | `agents/inspector.py` |
+| Error payloads reduced to a code | `CollectionError`, `ProviderError` |
+| No prompt text stored | `llm_calls` columns |
+| Public demo cannot be written to | `DEMO_READ_ONLY=true` makes `POST /reviews` return 403 |
+| Secrets kept out of git | `.env` and `.env.*` ignored, `.env.example` has blanks |
 
-## 10. Known limitations
+Full table in `docs/threat-model.md`.
 
-- **Simulated models and judge.** Skill tables and judge accuracy are assumptions. Absolute numbers should not be read as predictions for real models.
-- **Profiles keyed by category, not difficulty.** Averaging within a category blurs evidence; a difficulty signal would sharpen routing.
-- **Only the worker role is profiled in the benchmark.** Planner and synthesizer calls therefore start cheap at low risk (verified by schema or rules) or go to the strongest model at higher risk. The verifier role is chosen by `pick_judge` and is not yet routed through the registry.
-- **Judge errors are independent in the simulation.** Real judges share blind spots with the models they grade, so real performance of the verification layer may be worse.
-- **Cache effects are not modelled in expected-cost estimates.** The router assumes a cache miss, which is conservative.
-- **Workers run sequentially.** Independent steps could run in parallel to cut latency.
-- **The static task generator is one distribution.** Results across other distributions are not claimed.
-- **No authentication on the API.**
-- **Real-model entries are disabled by default** and their prices come from public price listings dated in `pricing_verified_on`; confirm them before relying on cost numbers. Prices that change with prompt size (a higher rate above a token threshold) are not modelled.
-- **Only the worker role is measured live.** Planner and synthesizer calls on real models therefore remain unproven and are judged.
-- **Free-tier limits are not published precisely** for every provider, so default throttles are conservative and may be adjusted with `--rpm` and `--tpm`.
+## 10. Configuration
 
-## 11. Extending the system
+| Variable | Default | Purpose |
+|---|---|---|
+| `DATABASE_URL` | local Postgres | Connection string (`postgresql+psycopg://...`) |
+| `SCAN_MODE` | `mock` | Recorded on each scan |
+| `ALLOWED_ORIGINS` | localhost:3000 and 127.0.0.1:3000 | Comma-separated CORS origins |
+| `DEMO_READ_ONLY` | `false` | `true` rejects review writes |
+| `GROQ_API_KEY` | empty | Empty means no LLM |
+| `SMALL_MODEL_NAME`, `LARGE_MODEL_NAME` | `openai/gpt-oss-20b`, `openai/gpt-oss-120b` | Check Groq for current names |
+| `*_INPUT_PRICE_PER_MILLION`, `*_OUTPUT_PRICE_PER_MILLION` | placeholders | Verify before quoting costs |
+| `LLM_BUDGET_USD` | 0.50 | Per-router cap |
+| `NEXT_PUBLIC_API_URL` | `http://127.0.0.1:8000` | Frontend to API |
 
-**Add a real model.** Add an entry to `models.json` with verified prices, context window, capability flags and privacy approval; set `enabled` to true; add the provider key; run profiling on your own labelled tasks so the registry has evidence for it.
+The database engine disables prepared-statement reuse (`prepare_threshold=None`) so it works behind Neon's pooler.
 
-**Add a task category.** Add a value to `TaskCategory`, a task generator and a grading rule in the benchmark, and (for the simulated world) a skill row per model. No router change is needed: the registry key space is open.
+## 11. Testing
 
-**Measure real models.** Use `app.profiling.cli` to profile them and `app.profiling.trace_cli` to trace the router and judge on held-out tasks (section 6.6). To run the full strategy comparison on real models, `SimulatedWorld` is a responder with the signature `(model, messages) -> str`: replace it with a backend that calls real models and replace `NoisyJudge` with `JudgeCheck`. The strategies, split, statistics and reporting are unchanged.
+| Area | Method |
+|---|---|
+| AWS collectors | moto, plus an injected denial for partial coverage |
+| GCP, Azure collectors | Fake API classes returning realistic shapes |
+| Detection, enrichment, governance, correlation | Plain unit tests |
+| Router, inspector | Fake provider, no network and no cost |
+| Pipeline, API, reviews, cost | Real Postgres (`ai_discovery_test`), recreated for each test |
+| Evals | Full three-cloud scan scored against labels, plus tests that the scorer can fail |
+| IAM policy | Read-only verbs only, secrets denied, matches catalog |
+| Read-only demo | `POST /reviews` returns 403 when the switch is on |
 
-**Change the policy.** Quality floors, the escalation limit, expected output fraction and verification cost are fields of `RoutingPolicy`.
+Run `pytest`. The database fixture lives in `tests/conftest.py`. Moto does not implement CloudTrail
+`LookupEvents`, so the owner-hint code treats that as "no hint" and tests use a fake session.
 
-**Use online learning.** The registry already holds Beta posteriors. Thompson sampling over them, restricted to low-risk traffic, is the natural next step, with the existing lower-bound rule kept for medium and high risk.
+## 12. Deployment
+
+| Part | Host | Notes |
+|---|---|---|
+| Frontend | Vercel, root directory `frontend` | `NEXT_PUBLIC_API_URL` points at the API |
+| API | Render free instance | Build `pip install .`, start `uvicorn ai_discovery.api.main:app --host 0.0.0.0 --port $PORT`, needs `PYTHONPATH=/opt/render/project/src/src` (packaging gap) |
+| Database | Neon | Migrated and seeded from a laptop with mock scans |
+| Scans | Operator's machine | The server never runs scans and holds no cloud or LLM keys |
+
+## 13. Failure behaviour
+
+| Failure | Result |
+|---|---|
+| One cloud call is denied | That scope is `partial` or `failed` with the error code. Others continue |
+| Everything denied | Scan finishes as `partial`, the CLI prints each gap and a warning |
+| Credentials belong to another account | Live scan refuses to start |
+| Tag lookup fails for one resource | Resource kept, scope `partial`, not counted as inspected |
+| CloudWatch call fails or no metric exists | Usage stays `activity_unknown` |
+| CloudTrail call fails or is throttled | Owner stays `unknown` (no coverage gap recorded yet) |
+| Groq down or key missing | Rules result stands, finding stays in review |
+| Model returns bad JSON | One escalation, then the rules result |
+| Budget reached | Calls blocked and logged, rules result stands |
+| A collector raises an unexpected error | Whole scan rolls back (one transaction), no partial data |
+
+## 14. Scalability
+
+Be clear on two lists. **Today** is what the code does. **Design** is how it would scale, not built.
+
+### Today: where the limits are
+
+| Area | Current behaviour | Limit |
+|---|---|---|
+| Collection | Sequential: region by region, service by service | Wall time grows with regions times services |
+| Per-resource calls | One tag lookup per Lambda and SageMaker resource, a `ListMetrics` plus metric query per usage-eligible resource, one CloudTrail lookup per untagged resource | Dominant cost and rate-limit risk, roughly linear in resources |
+| Paging | boto3 paginators are used for listings | Fine |
+| Transaction | One transaction for the whole scan | Long transaction on a big estate, and a crash loses everything |
+| API reads | Latest-observation maps built in Python for the review queue | Loads all observations of the latest scan into memory |
+| Inventory query | `DISTINCT ON` over one scan | Fine with the `scan_id` and `asset_key` indexes |
+| LLM | One request at a time, only for ambiguous findings | Latency adds up, but volume is small by design |
+| Tenancy | None | Single client per database |
+
+### Design: how it would scale to 20,000 or more resources
+
+```mermaid
+flowchart LR
+    SCH["Scheduler"] --> Q["Work queue: one job per account, region and service"]
+    Q --> W1["Worker"]
+    Q --> W2["Worker"]
+    Q --> W3["Worker"]
+    W1 --> STG[("Staging: resources and coverage")]
+    W2 --> STG
+    W3 --> STG
+    STG --> DET["Detection workers: rules"]
+    DET --> LQ["LLM queue: ambiguous only"]
+    LQ --> LW["LLM workers with shared budget"]
+    DET --> DB[("PostgreSQL")]
+    LW --> DB
+```
+
+| Concern | Approach |
+|---|---|
+| Parallel collection | One job per scope on a queue (SQS, Celery or similar). Workers are stateless and read-only |
+| Rate limits | Per-service token buckets, botocore adaptive retry mode, backoff with jitter. Throttled jobs become coverage gaps, not silent fallbacks |
+| N+1 calls | Prefer bulk APIs: Resource Groups Tagging API for tags, `GetMetricData` batching for usage, skip CloudTrail unless needed |
+| Failure isolation | One transaction per scope, not per scan. A scan row records which scopes finished |
+| Incremental scans | Use AWS Config or change events to rescan only changed resources, with a periodic full sweep |
+| Read performance | Keep a `current_assets` table updated at scan end, or a materialized view |
+| Table growth | Partition observations by scan date and archive old evidence |
+| LLM load | Cache by evidence hash, batch requests, shared budget across workers |
+| Multi-tenancy | `tenant_id` on every table, row-level security, a read-only role per tenant, per-tenant budgets |
+| Access | Cross-account role with external ID, short-lived credentials, no long-lived keys |
+| Observability | Metrics per scope (duration, calls, throttles), per-call LLM cost, scan success rate |
+
+LLM cost grows with the number of **ambiguous** resources only, which the eval measures per estate.
+No percentage is claimed, because it depends on how much hidden AI an account has.
+
+## 15. Adding a cloud or a service
+
+| To add | Do this |
+|---|---|
+| A service on an existing cloud | Add it to the catalog YAML, write one `_collect_*` method that returns resources and coverage, add tests |
+| A new cloud | Add `<cloud>.yaml`, implement `BaseCollector`, add the provider to `CloudProvider`. Detection, governance, storage, API and dashboard need no change |
+| A live GCP or Azure adapter | Implement the `GCPApi` or `AzureApi` protocol with the real SDK. The collector stays as it is |
+| A new evidence rule | Add a function to `detection/rules.py` that returns `Evidence`, add it to `gather_evidence`, add tests and labels |
+| A new LLM provider | Implement `LLMProvider.complete` and build it in `llm/factory.py` |
+
+## 16. Design: on-demand Bedrock discovery (not built)
+
+Plain `InvokeModel` and `Converse` calls on a shared foundation model create no resource, so listing
+finds nothing. Some Bedrock objects are listable (guardrails, agents, knowledge bases, custom and imported
+models, inference profiles, provisioned throughput, batch jobs). Pure on-demand use needs signals:
+
+| Signal | Tells us | Limits |
+|---|---|---|
+| CloudWatch `AWS/Bedrock` metrics by `ModelId` (invocations, tokens) | Which models, how often, when | No caller identity. `ListMetrics` shows only recently active metrics, so rare models need a query per known model id |
+| Model invocation logging (off by default) | Caller identity, model, time | Contains prompts, so read metadata only and only with consent |
+| CloudTrail data events | Who invoked what | Off by default, billed. Verify current behaviour |
+| IAM policies and service-last-accessed | Roles that may call or last called Bedrock | A permission is not proof of use |
+| VPC endpoint for bedrock-runtime, DNS, flow logs | A network path exists | Weak alone |
+| Cost data | Spend per model | Delayed. Verify per-principal attribution |
+
+Fit with the current design:
+
+- Model-level activity becomes a derived asset keyed by account, region and model id, labelled "not a cloud resource".
+- The existing `model_invocation` evidence type is strong, so a model with real invocations is `ai_confirmed`
+  with no change to the verdict rules.
+- Owner stays `unknown` unless logs or CloudTrail identify the caller, and coverage states that attribution is unavailable.
+- The approved register would need model-level entries, not only resource ids.
+- The same blind spot exists for Vertex on-demand Gemini and for external APIs such as OpenAI.
+
+## 17. Known gaps
+
+| Gap | Impact |
+|---|---|
+| No successful live AWS run | Rate limits, IAM sufficiency and real response shapes are untested |
+| Live adapters for GCP and Azure | These clouds are fixture-only |
+| No Bedrock collector, no on-demand Bedrock discovery | Bedrock use without a resource is invisible |
+| CloudTrail throttling is not a coverage gap | A throttled owner lookup silently becomes `unknown` |
+| No role assumption with external ID | Live scans use ambient credentials, unlike the threat model's target design |
+| No code, SBOM, IAM or network evidence | Hidden AI with clean names is missed |
+| No authentication on the API | Reviewer names are self-declared |
+| Reviews are not reopened when a verdict changes | An old approval can outlive a new finding |
+| Hand-set rules, no calibration | Strengths are engineering judgement |
+| A crashed scan leaves no record | Needs a failed-scan row written outside the main transaction |
+| Package is not importable after `pip install .` without `PYTHONPATH` | Render needs a workaround. Check `[tool.setuptools.packages.find]` |
+| `_status_for` duplicated in AWS and GCP collectors | Use `coverage_status_for` from `collectors/base.py` |
