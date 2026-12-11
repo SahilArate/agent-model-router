@@ -1,5 +1,7 @@
 # Agent Model Router
 
+![CI](https://github.com/SahilArate/agent-model-router/actions/workflows/ci.yml/badge.svg)
+
 **Choosing the right LLM for every agent call, so output quality stays high and cost stays low.**
 
 When several agents cooperate inside one application, each of them makes LLM calls with very different needs. A planner that must emit valid JSON, a worker extracting a number from an invoice, and a synthesizer writing a final answer do not need the same model. Sending everything to the strongest model wastes money. Sending everything to the cheapest model ships wrong answers. This project is a routing layer that decides, per call, which model to use, checks the result, and escalates only when the evidence says it must.
