@@ -1,253 +1,221 @@
-# LOGIC.md: how every decision is made
+# How the router thinks
 
-This file explains the decision rules, in the order the pipeline applies them. Each rule is
-deterministic unless it says otherwise, and each one has tests. Where a number or threshold
-appears, the file that holds it is named.
+This document explains the decision logic of Agent Model Router: how it picks a model for each
+LLM call, how it checks the answer, and when it spends more money. For code layout and APIs, see
+[TECHNICAL.md](TECHNICAL.md).
 
-## 1. The pipeline at a glance
+## The problem
 
-| # | Stage | Input | Output | Uses LLM? | Code |
-|---|---|---|---|---|---|
-| 0 | Verify account (live mode) | credentials, `--account-id` | proceed or refuse | No | `cli.py` |
-| 1 | Collect | cloud account, scope | `Resource` list plus coverage | No | `collectors/` |
-| 2 | Correlate | all resources | secrets linked to consumers | No | `detection/correlate.py` |
-| 3 | Evidence | one resource | `Evidence` list | No | `detection/rules.py` |
-| 4 | Verdict | evidence | `Finding` | No | `detection/classifier.py` |
-| 5 | Inspect | ambiguous finding | revised `Finding` | **Yes, optional** | `agents/inspector.py` |
-| 6 | Enrich | resource | owner, usage | No | `enrichment/` |
-| 7 | Assess | finding, register match | approval, reason codes, risk | No | `governance/` |
-| 8 | Persist | everything | append-only rows | No | `pipeline/scan.py` |
+A multi-agent app makes many LLM calls: a planner, several workers, a synthesizer. Sending every
+call to the strongest model wastes money. Sending every call to the cheapest model risks wrong
+answers. The router tries to use the cheapest model that is **measurably good enough**, and to
+notice when it was not.
 
-## 2. Evidence rules
+Three ideas make this work:
 
-Evidence is a clue, not a conclusion. Every record has a type, a strength, a source and a short detail.
-A detail never contains a secret value.
+1. **Hard rules first.** Some models are simply not allowed for a call.
+2. **Evidence, not guesses.** A model is only trusted for a kind of task if we have measured it.
+3. **Verify and escalate.** Every answer is checked. If it fails, a stronger model tries again.
 
-| Evidence type | Fires when | Strength | Why this strength |
+## One call, step by step
+
+```
+RoutingRequest
+   |
+   v
+Stage A  Hard constraints      remove models that break a rule
+   |
+   v
+Stage B  Pick the primary      cheapest model whose measured lower bound clears the floor
+   |
+   v
+Stage C  Escalation path       one stronger model per higher tier, cheapest first
+   |
+   v
+Generate -> Verify -> Accept | Escalate | Abstain
+```
+
+### Stage A: hard constraints
+
+A model is removed before any cost or quality reasoning if it breaks any of these rules
+(`router/constraints.py`):
+
+- the model is disabled
+- its provider is not in the request's allowed providers
+- the data is sensitive and the model is not approved for sensitive data
+- the context window is too small for input plus maximum output
+- tools or structured output are needed and the model does not support them
+- the worst-case cost (full output allowance, no cache hits) exceeds the call's budget
+
+Every rejection keeps its reasons, so the dashboard can show *why* a model was not considered.
+If nothing survives, the call is not made and the workflow abstains.
+
+Optimisation never overrides these rules. A cheap model that is not approved for sensitive data
+stays out no matter how good it looks.
+
+### Stage B: choose the primary model
+
+Each remaining model gets a **capability estimate** for this exact combination of
+*(model, agent role, task category)*. The estimate is described below. A model is **qualified**
+when it has enough evidence and its lower bound clears the quality floor for the call's risk
+level.
+
+| Situation | Mode | What the router does |
+|---|---|---|
+| At least one model is qualified | `proven` | Pick the cheapest qualified model |
+| None qualified, risk is **low** | `cheap_first` | Start with the cheapest eligible model and rely on verification |
+| None qualified, risk is medium or high | `strongest` | Use the strongest eligible model |
+
+If cheap-first is chosen, the router also checks whether it is really cheaper (see
+"Does cheap-first pay off?"). If not, it skips straight to the next tier and reports
+`direct_upgrade`.
+
+### Stage C: escalation path
+
+The fallback list holds one model per higher tier, in tier order, cheapest within each tier.
+The policy caps how many escalations are allowed (default 2).
+
+## Capability profiles
+
+For each *(model, agent, category)* the registry counts successes and failures. The true success
+rate is treated as **Beta distributed**:
+
+```
+alpha = 1 + successes      beta = 1 + failures      (a flat prior)
+mean        = alpha / (alpha + beta)
+lower_bound = the 5th percentile of Beta(alpha, beta)
+```
+
+The router compares the **lower bound**, not the mean. Thin evidence therefore cannot beat solid
+evidence. A model also needs at least 10 samples before it counts as having sufficient evidence.
+
+Examples with a perfect record:
+
+| Record | Mean | Lower bound (5%) |
+|---|---|---|
+| 0 / 0 | 0.50 | 0.05 |
+| 20 / 20 | 0.95 | **0.87** |
+| 50 / 50 | 0.98 | **0.94** |
+
+So 20 perfect answers are enough for a low-risk floor of 0.80 but not for the medium floor of
+0.90. Fifty perfect answers clear the medium floor but still not the high floor of 0.95. Trust
+has to be earned with more data.
+
+Profiles describe **our own task distribution**, not the model in general.
+
+## Risk levels and quality floors
+
+Risk says how costly a wrong answer is. It changes the **process**, not just the model.
+
+| Risk | Default floor | Cheap-first allowed | Independent verifier |
 |---|---|---|---|
-| `managed_ai_resource` | The service and resource type are listed as AI by nature in the catalog (SageMaker endpoint or notebook, Vertex endpoint, Azure OpenAI or ML workspace, and so on) | **strong** (from the catalog) | The resource exists to do AI |
-| `managed_ai_resource` for Azure AI Search | Search service present | **supporting** | Search is often plain keyword search |
-| `ai_secret_name` | An env var, app setting or secret is named like a known AI key, for example `OPENAI_API_KEY` | **supporting** | A name is a lead, not proof of any API call |
-| `ai_secret_name` (correlated) | An AI-named secret and a consumer with the same name in the same scope | **supporting** | Name match only |
-| `ai_dependency` | A Lambda layer name contains an AI package name on a word boundary | **supporting** | A package can be bundled and never called |
-| `gpu_instance_type` | Instance family is in the catalog GPU list | **weak** | GPUs also run simulations and rendering |
-| `name_hint` | The resource name contains a hint word (`llm`, `rag`, `chatbot` and so on) as a whole word | **weak** | Names mislead |
+| low | 0.80 | yes | only if the model was not proven |
+| medium | 0.90 | no | always |
+| high | 0.95 | no | always |
 
-Not built: `model_invocation`, `external_api_call`, `ai_iam_permission`. The types exist in the enum,
-no rule produces them yet. `model_invocation` is what on-demand Bedrock discovery would produce
-(see TECHNICAL.md section 16).
+Floors are configurable in `RoutingPolicy`.
 
-Matching details:
+## Does cheap-first pay off?
 
-- Name hints use whole words. `rag` matches `invoice-rag-helper` and does not match `storage`.
-- Layer names use package boundaries. `openai` matches `openai-python`; `torch` does not match `torchlight`.
-- Key Vault names use dashes, so names are normalised (`-` to `_`) before comparison.
-- SageMaker types such as `ml.g5.xlarge` are reduced to the family `g5` before the GPU check.
+Trying a cheap model first only saves money if it rarely fails. The router computes this
+instead of guessing (`router/cascade.py`):
 
-## 3. Verdict rules
-
-The classifier looks only at the strongest evidence present.
-
-```mermaid
-flowchart TD
-    E["Evidence list"] --> A{"Any strong evidence?"}
-    A -- "yes" --> C["ai_confirmed"]
-    A -- "no" --> B{"Any supporting evidence?"}
-    B -- "yes" --> S["ai_suspected, review_required, missing: runtime_invocations"]
-    B -- "no" --> W{"Any weak evidence?"}
-    W -- "yes" --> U["unknown, review_required"]
-    W -- "no" --> N["not_ai_evidenced"]
+```
+cascade = c_cheap + c_verify + P(escalate) * (c_strong + c_verify)
+direct  = c_strong + c_verify
 ```
 
-| Verdict | Meaning | Reviewer sees |
-|---|---|---|
-| `ai_confirmed` | Strong evidence that this resource is AI | Evidence list |
-| `ai_suspected` | Credible signals, no proof AI is ever called | What would settle it |
-| `unknown` | Only weak signals, or we could not inspect | A flag for review |
-| `not_ai_evidenced` | No AI evidence in what we inspected | Nothing stored. This is **not** proof AI is absent |
+`P(escalate)` is `1 - mean` of the cheap model's estimate. The cascade is used only if
+`cascade < direct`.
 
-A `Finding` with a confirmed or suspected verdict and no evidence cannot be created. The model rejects it.
+Worked example with `c_cheap = $0.001`, `c_strong = $0.01`, `c_verify = $0.0005`:
 
-### Worked examples
+| Cheap model failure chance | Cascade cost | Direct cost | Result |
+|---|---|---|---|
+| 30% | $0.00465 | $0.0105 | cheap-first wins |
+| 95% | $0.01148 | $0.0105 | skip the cheap model |
 
-| Resource | Evidence found | Verdict |
-|---|---|---|
-| SageMaker endpoint `churn-predictor` | managed AI resource (strong) | `ai_confirmed` |
-| Lambda `invoice-helper` with `OPENAI_API_KEY` env name | secret name (supporting) | `ai_suspected` |
-| Lambda with layer `openai-python` | dependency (supporting) | `ai_suspected` |
-| EC2 `g5.xlarge` named `gpu-worker` | GPU type (weak) | `unknown` |
-| Lambda `report-builder`, no signals | none | `not_ai_evidenced` |
-| Azure AI Search `docs-index` alone | managed resource (supporting) | `ai_suspected` |
-| Azure OpenAI account | managed AI resource (strong) | `ai_confirmed` |
+## Verification
 
-## 4. Secret correlation
+Every generated answer goes through a **verification pipeline**
+(`verification/`). Checks run cheapest first and stop at the first one that does not pass.
 
-An AI-named secret says something about whoever uses it. Linking is by name:
+- **Deterministic checks** cost nothing and cannot share a model's blind spots: non-empty,
+  schema validation (for example the planner must return valid JSON steps), required phrases,
+  regex, length limits.
+- **LLM judge** (optional, costs money): a different model grades the answer against a rubric.
 
-```mermaid
-flowchart LR
-    S["Secret named OPENAI_API_KEY"] --> M{"Consumer has same env var name, same provider and account, region matches or secret is global?"}
-    M -- "yes" --> L["Add supporting evidence to consumer, absorb the secret"]
-    M -- "no" --> K["Secret stays a standalone asset"]
-```
+Each agent call carries two pipelines: a basic one (deterministic only) and a judged one
+(deterministic plus judge). The router decides which one to use through the flag
+`requires_independent_verifier`. It is true when risk is above low, or when the chosen model was
+not proven. So the decision to pay for a judge is made in one place.
 
-An absorbed secret is not stored separately. A secret nobody appears to use stays visible, because an
-unused AI key is worth a look. The link is a name match: we never read env values, so we cannot see
-which secret a function actually reads.
+### Judge selection
 
-## 5. The LLM inspector
+- A configured judge (`JUDGE_MODEL` or a per-run choice) is used when it is enabled and is not
+  the worker.
+- Otherwise the cheapest model from a **different provider** is chosen, because different
+  providers are more likely to make different mistakes.
+- A same-provider judge is allowed but flagged as weaker.
+- A worker is never its own judge. A dedicated judge is also removed from the worker pool for
+  that run.
 
-Only findings that are `ai_suspected` or `unknown` go to the inspector.
+### Judges fail closed
 
-| Rule | Reason |
+If the judge cannot run or answers with something unparseable, the result is `ERROR`, not
+`PASS`. An output that could not be verified is never treated as verified.
+
+## After verification: accept, escalate or abstain
+
+(`verification/outcome.py`)
+
+| Verification result | Action |
 |---|---|
-| Input is a compact package: service, type, name, tag **keys**, env var **names**, evidence | No tag values, no secret values |
-| System prompt says all resource text is untrusted data | Prompt injection defence |
-| No tools, no cloud access | It can only read what it is given |
-| Allowed verdicts: `ai_suspected`, `not_ai_evidenced`, `unknown` | It can never confirm AI |
-| Cited evidence ids must be ones we sent | Blocks invented evidence |
-| Invalid JSON or schema counts as unusable output | Triggers escalation |
-| Result is always `review_required` | A model opinion is never final |
-| Its confidence is stored as `llm_confidence` | Model-reported, **not** a calibrated probability |
-| If the LLM is missing or fails, the rules result stands | The LLM is optional |
+| All checks pass | **Accept** |
+| A check failed and a stronger model remains | **Escalate** with the failure reason added to the prompt |
+| A check failed and no stronger model remains | **Abstain** |
+| A check could not run (error) | **Abstain**: the output is unverified, not known to be bad, so a more expensive model would not help |
 
-If the inspector returns `not_ai_evidenced`, the asset leaves the inventory. That is intentional
-and covered by a test.
+If a provider call itself fails (timeout, API error), the executor moves to the next fallback
+model without counting it as a quality failure.
 
-## 6. Model routing
+## Budgets and loop safety
 
-| Step | Rule |
-|---|---|
-| Model choice | Start on the small model |
-| Escalation | Only when the output fails validation, and only once, to the large model |
-| Provider error | Logged, no escalation, rules result kept |
-| Budget | Checked before each call. Over budget logs `budget_blocked` and skips the call |
-| Output tokens | Minimum 400, because reasoning models spend tokens thinking |
-| Logging | Task, tier, model, tokens, cost, latency, outcome. No prompt text |
-| Cost report | Actual cost, plus an estimate of the same requests on the large model only |
+Every workflow has a `Budget` with a maximum cost and a maximum number of calls. It is checked
+**before every model call**. A single call can overshoot by its own cost, but it cannot loop. The
+escalation loop is also bounded: each pass uses up one model from the fallback list.
 
-Configured in `config.py` and `.env`: model names, per-million-token prices, `LLM_BUDGET_USD` (default 0.50).
+## The workflow
 
-## 7. Enrichment
+(`workflow/runner.py`)
 
-### Owner
+1. **Planner** breaks the task into steps (schema-checked JSON).
+2. **Worker** runs each step, seeing short summaries of earlier results (each compressed to about
+   400 characters so context does not grow at every hop).
+3. **Synthesizer** combines the results into the final answer.
 
-| Order | Source | Stored as |
-|---|---|---|
-| 1 | Tag, checked in this order: `owner`, `team`, `business-owner`, `cost-center-owner` (case-insensitive, empty ignored) | `explicit_tag` |
-| 2 | CloudTrail create event for the resource, last 90 days, only when no tag exists | `inferred_creator` |
-| 3 | Nothing found, or the lookup failed or is unsupported | `unknown` |
+Every call goes through the same routed executor. If any agent abstains, the workflow stops
+instead of building on an unverified result, and reports where it stopped.
 
-Only `explicit_tag` counts as a verified owner. The creator may be a pipeline role, or may have left.
-A failed or throttled CloudTrail lookup currently falls back to `unknown` without a coverage gap (known gap).
+## How profiles are learned
 
-### Usage
+- **Benchmark** (`python -m app.benchmark.cli`): generates tasks with known answers from a seed,
+  splits them 40/20/40 into train / validation / test, learns profiles on train, tunes the
+  low-risk floor on validation only, then compares five strategies on the held-out test split.
+  Results come with Wilson intervals and exact McNemar tests. The models in this benchmark are
+  **simulated**, so it tests the machinery, not real model quality.
+- **Live profiling** (`python -m app.profiling.cli`): measures real models on the same kinds of
+  tasks and writes separate live profiles. Simulated and live profiles are kept apart on purpose,
+  so simulated skill numbers can never route real calls.
+- **Judge evaluation** (`python -m app.profiling.judge_cli`): tests a judge on its own using
+  answers known to be right or wrong, so judges are chosen by measured catch rate.
 
-The reader asks CloudWatch which metrics exist for the resource (`ListMetrics`), then sums each one
-over the window. This also finds SageMaker's extra `VariantName` dimension.
+## What the router does not do
 
-| Measured value | Activity status |
-|---|---|
-| No metric exists, call failed, or resource type unsupported (`None`) | `activity_unknown` |
-| Calls greater than 0 in the window | `active_observed` |
-| Metric exists, 0 calls, earlier use known | `dormant_observed` |
-| Metric exists, 0 calls, no earlier use known | `no_activity_observed` |
-
-`None` and `0` mean different things: "could not measure" and "measured nothing". A function that has
-never published a metric is therefore unknown, not idle. Usage is stored as a count and a window
-(for example 4,000 in 30 days), never as a vague label. Only Lambda and SageMaker endpoints have a
-metric today. A Lambda's invocations are function activity, not proof of AI calls.
-
-## 8. Approval and risk
-
-The register is matched on provider and **native resource id**, never on name alone. One approved system
-can list several resources.
-
-| Register result | Condition |
-|---|---|
-| `matched` | Found, and no differences |
-| `out_of_scope` | Found, with issues: `account_mismatch`, `region_not_approved`, `owner_mismatch` |
-| `not_found` | No entry for this resource |
-
-An owner is only compared when both the register and the scan know one. An empty `approved_regions` list means any region.
-
-| Finding | Register result | Approval status | Reason codes | Risk |
-|---|---|---|---|---|
-| Confirmed or suspected | `matched` | `approved` | none | low |
-| Confirmed or suspected | `out_of_scope` | `governance_exception` | one per issue | medium |
-| Confirmed, owner not an explicit tag | `not_found` | `potential_shadow_ai` | `not_in_approved_register`, `owner_unverified` | **high** |
-| Confirmed, owner tagged | `not_found` | `potential_shadow_ai` | `not_in_approved_register` | medium |
-| Suspected | `not_found` | `potential_shadow_ai` | adds `ai_use_unconfirmed` | medium |
-| Unknown or not AI | any | `not_assessed` | none | unassessed |
-
-The label says **potential** because the register may simply be out of date. A person makes the final call.
-The LLM never sets risk. The table above is the policy, in `governance/shadow.py`.
-
-## 9. Coverage and scan safety
-
-Every collector returns coverage with its resources: one record per provider, account, region and service.
-
-| Status | When |
-|---|---|
-| `complete` | No errors |
-| `partial` | Some resources found and some calls failed |
-| `failed` | Nothing found and a call failed |
-
-A failed or denied call becomes a coverage gap with the error code and operation. The other services still run.
-A scan with any gap is stored as `partial`.
-
-Live-run safeguards, added after the first real attempt:
-
-| Safeguard | Behaviour |
-|---|---|
-| Account verification | Live mode calls `sts:GetCallerIdentity` and refuses to scan if the credentials belong to a different account than `--account-id` |
-| Gap reasons printed | Each failing call is listed, for example `ap-south-1/lambda: AccessDeniedException on lambda:ListFunctions` |
-| All-denied warning | If nothing was discovered and scopes failed, the CLI warns that permissions need checking instead of looking like a clean scan |
-
-## 10. Review workflow
-
-```mermaid
-stateDiagram-v2
-    [*] --> pending_review: asset needs a person
-    pending_review --> approved: approve
-    pending_review --> escalated: escalate
-    escalated --> approved: approve
-    escalated --> escalated: escalate again
-    approved --> [*]
-```
-
-An asset needs a person when it is `review_required`, a potential shadow AI, or a governance exception.
-Each decision adds a row with reviewer and reason. Nothing is edited, so the history is the audit trail.
-Approving does not change the register. It records that someone accepted the finding.
-On the public demo (`DEMO_READ_ONLY=true`) the API rejects decisions with 403.
-
-## 11. Change detection
-
-`/changes` compares the assets in the latest scan with the scan before it.
-
-| Result | Meaning |
-|---|---|
-| New | In the latest scan, not the previous one |
-| Missing | In the previous scan, not the latest |
-
-Missing does not mean deleted. It may be deleted, moved, cleared on review, or hidden by a coverage gap.
-The API says so and points to `/coverage/latest`.
-
-## 12. How the system is judged: the eval
-
-`evals/ground_truth.py` holds hand-written expected answers for the demo estate, written before scoring.
-Resources not stored by a scan are treated as "not AI, not assessed", so negatives are tested too.
-
-| Metric | Definition |
-|---|---|
-| Detection precision, recall | Positive means `ai_confirmed` or `ai_suspected`. `unknown` is not positive |
-| Verdict and approval accuracy | Exact match against the label |
-| Shadow AI precision, recall | Positive means `potential_shadow_ai` |
-| Scopes complete, resources inspected | Coverage ratios |
-
-Unlabelled assets that were flagged count as false positives. A ratio with nothing to measure prints `n/a`.
-Tests prove the scorer can fail: with detection and secret linking both disabled, recall drops to 0,
-and removing the register lowers shadow precision.
-
-This eval says the pipeline is consistent with its labels on an invented estate. It does not say it would
-score the same on a real account.
+- It does not predict how hard an individual prompt is. Profiles are per category, not per
+  difficulty.
+- Profiles are loaded from files at start-up; live traffic does not update them yet.
+- Capability is measured against the task types we generate. A new kind of task needs new
+  evidence.
+- A judge can be wrong. That is why deterministic checks run first and why the judge's own
+  accuracy is measured separately.
