@@ -3,7 +3,7 @@
 How Agent Model Router is built: stack, folder layout, request flow, API and configuration.
 For the reasoning behind the routing decisions, see [LOGIC.md](LOGIC.md).
 
-> This document covers the **backend**. The dashboard (frontend) is described in the README.
+> Covers the backend API and the React dashboard.
 
 ## Stack
 
@@ -214,3 +214,60 @@ Floors should be tuned on validation data, not on the test split.
 - The multi-agent workflow runs steps one after another (no parallel workers).
 - No authentication or rate limiting on the API.
 - Results and profiles are stored as JSON files, not in a database.
+
+## Dashboard (frontend)
+
+A single-page React app in `frontend/` that runs workflows against the API and shows how each
+model was chosen.
+
+| Area | Technology |
+|---|---|
+| UI | React 18, TypeScript (strict mode) |
+| Build tool | Vite |
+| Agent graph | React Flow (`@xyflow/react`) |
+| Charts | Hand-written SVG (no chart library) |
+| Styling | One CSS file with CSS variables; dark mode follows the operating system setting |
+
+### Layout
+
+```
+frontend/src/
+  main.tsx               entry point
+  App.tsx                tabs (Live run, Benchmark), API health polling, run state
+  api.ts                 typed fetch wrapper: health, models, run, benchmark
+  types.ts               TypeScript types that mirror backend/app/api/schemas.py
+  format.ts              money, percent and time formatting helpers
+  styles.css
+  components/
+    RunForm.tsx          task, mode, judge, risk, category, budget, sensitive data
+    Summary.tsx          outcome, cost, budget used, calls, escalations, latency tiles
+    AgentGraph.tsx       planner, workers and synthesizer as a clickable graph
+    TraceDetail.tsx      candidates table, escalations, attempts and checks for one call
+    BenchmarkView.tsx    benchmark results from GET /benchmark
+```
+
+### How it works
+
+- On load, the app asks `GET /health` every 4 seconds until the API answers. This covers free
+  hosting that sleeps when idle.
+- Running a workflow sends `POST /run` and stores the whole trace. Clicking an agent in the
+  graph shows that call's routing decision, escalation reasons and verification checks.
+- `types.ts` is copied by hand from the backend schemas, so change both together.
+
+### Configuration and commands
+
+The API address comes from `VITE_API_URL` at **build time** (default `http://localhost:8000`).
+The browser calls the API directly, so the address must be reachable from the browser.
+
+```bash
+cd frontend
+npm ci              # install exact versions from package-lock.json
+npm run dev         # dev server at http://localhost:5173
+npm run build       # type-check and build to dist/
+```
+
+### Docker
+
+`frontend/Dockerfile` builds the site with Node, then serves the static files with nginx.
+`docker-compose.yml` publishes it on port **5173**, because the backend's CORS list allows
+`http://localhost:5173`. Serving it on another port needs `CORS_ORIGINS` set on the backend.
