@@ -222,12 +222,18 @@ Open http://localhost:5173. The Live run tab uses simulated models, so it is fre
 ## Run with Docker
 
 ```bash
-cp backend/.env.example backend/.env   # optional: add keys for live mode
+copy backend\.env.example backend\.env   # optional: add API keys for live mode (Windows)
+# cp backend/.env.example backend/.env   # macOS / Linux
 docker compose up --build
 ```
 
-The API is then at http://localhost:8000 (interactive docs at `/docs`).
-Mock mode needs no API keys.
+| Service | URL |
+|---|---|
+| Dashboard | http://localhost:5173 |
+| API | http://localhost:8000 (interactive docs at `/docs`) |
+
+Simulated mode needs no API keys. The first build is slow because `litellm` is a large
+dependency; later builds reuse the cache. Stop everything with `docker compose down`.
 
 ### Using real models
 
