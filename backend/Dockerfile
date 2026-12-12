@@ -2,7 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10
 
 # The app finds its data folder relative to the code
 # (backend/app/api/services.py -> ../../../data), so we keep that layout.
@@ -11,7 +12,8 @@ COPY backend/ /srv/backend/
 COPY data/ /srv/data/
 
 # Editable install keeps the code at /srv/backend, so that relative path still works.
-RUN pip install -e /srv/backend
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -e /srv/backend
 
 # Run as a normal user, not root.
 RUN useradd --create-home --uid 1000 appuser \
