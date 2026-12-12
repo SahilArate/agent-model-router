@@ -24,6 +24,7 @@ It is built as a working system rather than a diagram: a routing engine, a verif
     - [What the numbers say](#what-the-numbers-say)
     - [The saving depends on the judge, and the benchmark shows it](#the-saving-depends-on-the-judge-and-the-benchmark-shows-it)
   - [6. Quick start](#6-quick-start)
+  - [Run with Docker](#run-with-docker)
     - [Using real models](#using-real-models)
   - [7. Repository layout](#7-repository-layout)
   - [8. API](#8-api)
@@ -217,6 +218,16 @@ npm run dev
 ```
 
 Open http://localhost:5173. The Live run tab uses simulated models, so it is free and works offline.
+
+## Run with Docker
+
+```bash
+cp backend/.env.example backend/.env   # optional: add keys for live mode
+docker compose up --build
+```
+
+The API is then at http://localhost:8000 (interactive docs at `/docs`).
+Mock mode needs no API keys.
 
 ### Using real models
 
