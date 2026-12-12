@@ -1,0 +1,13 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: backend/.env
+        required: false   # works without keys: mock mode needs none
+    volumes:
+      - ./data:/srv/data  # profiles and benchmark results persist outside the container
+    restart: unless-stopped
