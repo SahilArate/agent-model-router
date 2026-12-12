@@ -45,3 +45,22 @@ jobs:
 
       - name: Build
         run: npm run build
+
+    docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend image
+        run: docker build -f backend/Dockerfile -t agent-model-router-backend .
+
+      - name: Smoke test (container starts and /health answers)
+        run: |
+          docker run -d --name amr -p 8000:8000 agent-model-router-backend
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then exit 0; fi
+            sleep 2
+          done
+          docker logs amr
+          exit 1
