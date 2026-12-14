@@ -1,5 +1,9 @@
 # Agent Model Router
 
+![CI](https://github.com/SahilArate/agent-model-router/actions/workflows/ci.yml/badge.svg)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![Docker ready](https://img.shields.io/badge/docker-compose-2496ED)
+
 **Choosing the right LLM for every agent call, so output quality stays high and cost stays low.**
 
 When several agents cooperate inside one application, each of them makes LLM calls with very different needs. A planner that must emit valid JSON, a worker extracting a number from an invoice, and a synthesizer writing a final answer do not need the same model. Sending everything to the strongest model wastes money. Sending everything to the cheapest model ships wrong answers. This project is a routing layer that decides, per call, which model to use, checks the result, and escalates only when the evidence says it must.
@@ -8,11 +12,22 @@ It is built as a working system rather than a diagram: a routing engine, a verif
 
 ![Dashboard: a live run showing each agent, the model it received and why](docs/images/dashboard-run.png)
 
+### At a glance
+
+| | Simulated benchmark (tests the method) | Real models (Groq workers, Gemini or Groq judge) |
+|---|---|---|
+| **Quality** | 97.1% vs 97.5% for always-strongest (p = 0.58, indistinguishable) | 59/60 coding tasks correct with routing and a judge |
+| **Cost** | About 8% cheaper per success than always-strongest | A judge can erase the saving: verifying every coding answer cost more than using the strong model |
+| **Wrong answers shipped** | 1.0%, against 32% for cheap-only | Judge `gpt-oss-120b` caught 39/39 wrong answers; `gemini-3.5-flash-lite` caught 73% |
+
+The real-model column is small (20 to 60 tasks per run, free-tier models) and is reported with its limits in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
 ---
 
 ## Contents
 
 - [Agent Model Router](#agent-model-router)
+    - [At a glance](#at-a-glance)
+  - [The real-model column is small (20 to 60 tasks per run, free-tier models) and is reported with its limits in `docs/LIVE_VALIDATION.md`.](#the-real-model-column-is-small-20-to-60-tasks-per-run-free-tier-models-and-is-reported-with-its-limits-in-docslive_validationmd)
   - [Contents](#contents)
   - [1. The problem](#1-the-problem)
   - [2. The approach in one page](#2-the-approach-in-one-page)
@@ -23,6 +38,7 @@ It is built as a working system rather than a diagram: a routing engine, a verif
   - [5. Results](#5-results)
     - [What the numbers say](#what-the-numbers-say)
     - [The saving depends on the judge, and the benchmark shows it](#the-saving-depends-on-the-judge-and-the-benchmark-shows-it)
+    - [Results on real models](#results-on-real-models)
   - [6. Quick start](#6-quick-start)
   - [Run with Docker](#run-with-docker)
     - [Using real models](#using-real-models)
@@ -145,6 +161,7 @@ E[cost] = c_cheap + c_verify + P(escalate) · (c_strong + c_verify)
 and only beats going directly to the stronger model when that is smaller than `c_strong + c_verify`. The router evaluates this with the measured failure rate of the cheap model and skips the cheap step when it would lose.
 
 ## 5. Results
+- [Results on real models](#results-on-real-models)
 
 The benchmark runs five strategies on the same tasks and scores every answer against exact ground truth.
 
@@ -182,6 +199,33 @@ Verification is not free. How much the router saves depends on what the judge co
 A cheap judge unlocks large savings but lets a few more errors through. An expensive, weak judge can make the router cost *more* than the strongest model. The judge is part of the system and has to be measured like everything else.
 
 ![Benchmark tab of the dashboard](docs/images/dashboard-benchmark.png)
+
+### Results on real models
+
+The simulated benchmark proves the method. These runs check it on real models: two Groq models as workers (`gpt-oss-20b` cheap, `gpt-oss-120b` strong) and a judge from a different provider. Everything ran on free tiers; costs are what the calls would cost at list price.
+
+**Which judge catches mistakes?** Both saw the same 80 items (40 tasks, each with its right answer and a plausible wrong one).
+
+| Judge | Catches wrong answers | Wrongly rejects right answers |
+|---|---|---|
+| `gpt-oss-120b` | 39/39 (100%, 95% CI 91–100%) | 0/40 (0%) |
+| `gemini-3.5-flash-lite` | 29/40 (73%, 95% CI 57–84%) | 2/40 (5%) |
+
+The weaker judge was weakest on coding (2/8 caught), which is where verification matters most. A judge cannot verify what it cannot solve.
+
+**What does verification cost?** Coding tasks, per correct answer:
+
+| Setup | Cost per success | Correct |
+|---|---|---|
+| `gpt-oss-20b` alone, no judge | $0.000107 | 19/20 |
+| `gpt-oss-120b` alone, no judge | $0.000201 | 19/20 |
+| Router with the `flash-lite` judge | $0.000248 | 59/60 |
+
+The router gave the most correct answers, but on coding the judge call cost more than simply using the strong model. This confirms the sensitivity table above: the judge is part of the system and has to be measured. The next step is to run free deterministic checks (execute code, check arithmetic) before any paid judge.
+
+**What went wrong, and what it taught.** On one task the judge rejected a correct answer, so the router escalated and the stronger model returned an empty reply. That led to a cut-off in the token budget being the more likely cause of many escalations. Details are in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
+
+*Limits:* 20 to 60 tasks per run, one synthetic task family with exact answers, synthetic wrong answers in the judge test, and free-tier models whose availability shaped the setup.
 
 ## 6. Quick start
 
