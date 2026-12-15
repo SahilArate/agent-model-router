@@ -1,0 +1,1 @@
+"""OpenAI-compatible gateway: lets existing OpenAI clients use the router unchanged."""
