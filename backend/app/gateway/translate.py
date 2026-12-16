@@ -1,0 +1,203 @@
+"""Translate between the OpenAI chat format and the router's own call description.
+
+Everything here is a pure function with no I/O, so it is easy to test. The HTTP endpoint that
+uses these functions is a separate, thin layer.
+
+Design choices:
+- The `model` a client sends is ignored. The router decides. The response's `model` field
+  reports the model that really answered, so clients can see what was used.
+- Routing hints that OpenAI has no field for travel in request headers: `x-router-risk`,
+  `x-router-category` and `x-router-sensitive`.
+- A call is only returned to the client once verification accepted it. Otherwise the caller
+  gets an explicit error, never an unverified answer.
+"""
+
+import time
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from app.agents.common import VerifierFactory
+from app.api.openai_schemas import (
+    AUTO_MODEL,
+    ChatCompletionMessage,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    Choice,
+    ErrorBody,
+    ErrorResponse,
+    ModelList,
+    ModelObject,
+    RouterInfo,
+    Usage,
+)
+from app.core.types import AgentRole, RiskLevel, TaskCategory
+from app.llm.types import ChatMessage
+from app.verification.checks import non_empty
+from app.workflow.spec import CallSpec
+from app.workflow.trace import CallTrace
+
+DEFAULT_MAX_OUTPUT_TOKENS = 1024
+MAX_OUTPUT_TOKENS_CAP = 4096
+RUBRIC = "The answer must correctly and completely respond to the user's request."
+
+HEADER_RISK = "x-router-risk"
+HEADER_CATEGORY = "x-router-category"
+HEADER_SENSITIVE = "x-router-sensitive"
+
+# The router's message type has three roles. OpenAI's extra roles are folded into them.
+_ROLE_MAP = {
+    "system": "system",
+    "developer": "system",
+    "user": "user",
+    "assistant": "assistant",
+    "tool": "user",
+}
+_TRUE = {"1", "true", "yes"}
+_FALSE = {"0", "false", "no", ""}
+
+
+class GatewayInputError(ValueError):
+    """The request cannot be turned into a routed call. The message is safe to show clients."""
+
+    def __init__(self, message: str, param: str | None = None) -> None:
+        super().__init__(message)
+        self.param = param
+
+
+@dataclass(frozen=True)
+class GatewayOptions:
+    """Routing hints for one gateway call."""
+
+    category: TaskCategory = TaskCategory.REASONING
+    risk: RiskLevel = RiskLevel.LOW
+    contains_sensitive_data: bool = False
+
+
+def options_from_headers(headers: Mapping[str, str]) -> GatewayOptions:
+    """Read the optional x-router-* headers. Missing headers keep the safe defaults."""
+    lowered = {key.lower(): value.strip() for key, value in headers.items()}
+
+    def pick(name: str, enum_type):
+        raw = lowered.get(name)
+        if raw is None or raw == "":
+            return None
+        try:
+            return enum_type(raw.lower())
+        except ValueError:
+            allowed = ", ".join(member.value for member in enum_type)
+            raise GatewayInputError(
+                f"Invalid {name} '{raw}'. Use one of: {allowed}.", param=name
+            ) from None
+
+    sensitive_raw = lowered.get(HEADER_SENSITIVE, "").lower()
+    if sensitive_raw not in _TRUE | _FALSE:
+        raise GatewayInputError(
+            f"Invalid {HEADER_SENSITIVE} '{sensitive_raw}'. Use true or false.",
+            param=HEADER_SENSITIVE,
+        )
+
+    defaults = GatewayOptions()
+    return GatewayOptions(
+        category=pick(HEADER_CATEGORY, TaskCategory) or defaults.category,
+        risk=pick(HEADER_RISK, RiskLevel) or defaults.risk,
+        contains_sensitive_data=sensitive_raw in _TRUE,
+    )
+
+
+def to_messages(request: ChatCompletionRequest) -> tuple[ChatMessage, ...]:
+    """Convert the client's messages. Messages without text are dropped."""
+    converted = []
+    for message in request.messages:
+        text = message.text()
+        if not text.strip():
+            continue
+        if message.role == "tool":
+            text = f"Tool result:\n{text}"
+        converted.append(ChatMessage(role=_ROLE_MAP[message.role], content=text))
+    if not converted:
+        raise GatewayInputError("The messages contain no text.", param="messages")
+    return tuple(converted)
+
+
+def output_limit(request: ChatCompletionRequest) -> int:
+    """The output budget for the call: what the client asked for, within the gateway's cap."""
+    return min(request.requested_max_tokens or DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CAP)
+
+
+def to_call_spec(
+    request: ChatCompletionRequest, options: GatewayOptions, verifiers: VerifierFactory
+) -> CallSpec:
+    """Describe the client's request as one routed, verified call."""
+    basic, judged = verifiers.build([non_empty()], RUBRIC)
+    return CallSpec(
+        agent=AgentRole.WORKER,
+        category=options.category,
+        risk=options.risk,
+        messages=to_messages(request),
+        pipeline=basic,
+        judged_pipeline=judged,
+        max_output_tokens=output_limit(request),
+        contains_sensitive_data=options.contains_sensitive_data,
+    )
+
+
+def new_completion_id() -> str:
+    return f"chatcmpl-{uuid.uuid4().hex[:24]}"
+
+
+def to_response(
+    trace: CallTrace,
+    *,
+    max_output_tokens: int,
+    completion_id: str | None = None,
+    created: int | None = None,
+) -> ChatCompletionResponse:
+    """Build the OpenAI response for an accepted call.
+
+    `usage` describes the answer the client receives (the final attempt). The full cost,
+    including rejected attempts and verification, is reported in the `router` block.
+    """
+    if not trace.accepted or trace.output is None or not trace.attempts or trace.decision is None:
+        raise ValueError("only an accepted call can be turned into a completion")
+
+    final = trace.attempts[-1]
+    return ChatCompletionResponse(
+        id=completion_id or new_completion_id(),
+        created=created if created is not None else int(time.time()),
+        model=final.model_id,
+        choices=[
+            Choice(
+                message=ChatCompletionMessage(content=trace.output),
+                finish_reason="length" if final.output_tokens >= max_output_tokens else "stop",
+            )
+        ],
+        usage=Usage(
+            prompt_tokens=final.input_tokens,
+            completion_tokens=final.output_tokens,
+            total_tokens=final.input_tokens + final.output_tokens,
+        ),
+        router=RouterInfo(
+            model_id=final.model_id,
+            routing_mode=trace.decision.mode.value,
+            cost_usd=trace.cost_usd,
+            escalations=trace.escalations,
+            reason=trace.decision.reason,
+        ),
+    )
+
+
+def to_error(trace: CallTrace) -> ErrorResponse:
+    """The error for a call the router refused to answer, in OpenAI's error format."""
+    return ErrorResponse(
+        error=ErrorBody(
+            message=f"The router could not produce a verified answer: {trace.reason}",
+            type="server_error",
+            code="router_abstained",
+        )
+    )
+
+
+def model_list() -> ModelList:
+    """What GET /v1/models returns: the single virtual model that means 'let the router pick'."""
+    return ModelList(data=[ModelObject(id=AUTO_MODEL)])

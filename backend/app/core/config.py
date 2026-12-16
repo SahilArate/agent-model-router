@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Environment variable that holds each provider's API key.
@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     judge_model: str | None = None
     # Extra browser origins allowed to call the API, comma separated (the deployed dashboard).
     cors_origins: str = ""
+
+    # OpenAI-compatible gateway (POST /v1/chat/completions).
+    # "mock" uses free simulated models; "live" spends real money on real providers.
+    gateway_mode: Literal["mock", "live"] = "mock"
+    # Clients send this as their OpenAI API key (Authorization: Bearer ...). Live mode requires it.
+    gateway_api_key: SecretStr | None = None
+    # Hard limits for one gateway request, so a single call can never run away.
+    gateway_max_cost_usd: float = Field(default=0.10, gt=0)
+    gateway_max_calls: int = Field(default=10, ge=1, le=50)
 
     @property
     def cors_origin_list(self) -> list[str]:
