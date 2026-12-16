@@ -48,6 +48,13 @@ class RunPlan:
     judge_model_id: str | None  # None means the judge is picked automatically for each call
 
 
+@dataclass(frozen=True)
+class CallPlan:
+    executor: RoutedExecutor
+    verifiers: VerifierFactory
+    judge_model_id: str | None
+
+
 @dataclass
 class Services:
     catalog: ModelCatalog
@@ -111,7 +118,8 @@ class Services:
         priced = judge or min(models, key=lambda m: estimated_judge_cost(m))
         return replace(self.policy, verify_cost_usd=estimated_judge_cost(priced))
 
-    def plan_run(self, mode: Mode, *, max_steps: int, judge_model: str | None = None) -> RunPlan:
+    def _assemble(self, mode: Mode, judge_model: str | None) -> CallPlan:
+        """The router, executor and verifiers for a mode. Shared by every entry point."""
         models = self.models_for(mode)
         if not models:
             raise NoModelsError(
@@ -143,10 +151,20 @@ class Services:
             judge_candidates=tuple(models),
             judge_model_id=judge.id if judge else None,
         )
-        workflow = MultiAgentWorkflow(
-            RoutedExecutor(router, client), verifiers, max_steps=max_steps
+        return CallPlan(
+            executor=RoutedExecutor(router, client),
+            verifiers=verifiers,
+            judge_model_id=judge.id if judge else None,
         )
-        return RunPlan(workflow=workflow, judge_model_id=judge.id if judge else None)
+
+    def plan_run(self, mode: Mode, *, max_steps: int, judge_model: str | None = None) -> RunPlan:
+        plan = self._assemble(mode, judge_model)
+        workflow = MultiAgentWorkflow(plan.executor, plan.verifiers, max_steps=max_steps)
+        return RunPlan(workflow=workflow, judge_model_id=plan.judge_model_id)
+
+    def plan_call(self, mode: Mode, *, judge_model: str | None = None) -> CallPlan:
+        """What a single routed call needs, without the multi-agent workflow around it."""
+        return self._assemble(mode, judge_model)
 
 
 def build_services(settings: Settings | None = None) -> Services:
