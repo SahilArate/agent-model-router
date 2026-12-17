@@ -207,6 +207,18 @@ to `AgentRole`, and call it from the workflow.
 **Change routing behaviour.** Adjust `RoutingPolicy` (floors, escalations, verification cost).
 Floors should be tuned on validation data, not on the test split.
 
+## OpenAI-compatible gateway
+
+`app/gateway/` lets OpenAI clients use the router unchanged.
+
+- `api/openai_schemas.py`: request, response and error models (unknown request fields are ignored; streaming and tools are reported as unsupported).
+- `gateway/translate.py`: pure functions that turn an OpenAI request into a `CallSpec` and an accepted `CallTrace` into a completion. The client's `model` is ignored; routing hints come from `x-router-*` headers. `usage` describes the delivered answer, while the `router` block holds the total cost including rejected attempts.
+- `gateway/routes.py`: `POST /v1/chat/completions` and `GET /v1/models`, bearer-key check, OpenAI-format errors under `/v1`, per-request budget. A refused call returns `422` on purpose, because OpenAI SDKs retry 5xx errors.
+- `Services.plan_call` builds the executor and verifiers; `plan_run` reuses the same assembly.
+
+Settings: `GATEWAY_MODE`, `GATEWAY_API_KEY`, `GATEWAY_MAX_COST_USD`, `GATEWAY_MAX_CALLS`.
+Known limits: no streaming or tool calls; the judge sees only the last message of a conversation; the category defaults to `reasoning` unless the client sends `x-router-category`.
+
 ## Known limits
 
 - Capability profiles are per category, not per prompt difficulty.

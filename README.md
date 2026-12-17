@@ -41,6 +41,7 @@ The real-model column is small (20 to 60 tasks per run, free-tier models) and is
     - [Results on real models](#results-on-real-models)
   - [6. Quick start](#6-quick-start)
   - [Run with Docker](#run-with-docker)
+  - [Use it as a drop-in OpenAI replacement](#use-it-as-a-drop-in-openai-replacement)
     - [Using real models](#using-real-models)
   - [7. Repository layout](#7-repository-layout)
   - [8. API](#8-api)
@@ -278,6 +279,42 @@ docker compose up --build
 
 Simulated mode needs no API keys. The first build is slow because `litellm` is a large
 dependency; later builds reuse the cache. Stop everything with `docker compose down`.
+
+## Use it as a drop-in OpenAI replacement
+
+The router speaks the OpenAI chat API. Any app or library that supports a custom `base_url`
+gets routing, verification and a cost limit by changing **one line**:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="your-gateway-key")
+reply = client.chat.completions.create(
+    model="gpt-4o",  # ignored: the router picks the model
+    messages=[{"role": "user", "content": "Summarise the main contract risks."}],
+    extra_headers={"x-router-risk": "high"},  # optional routing hint
+)
+print(reply.model)                      # the model that really answered
+print(reply.model_extra["router"])      # why it was chosen, cost, escalations
+```
+
+A runnable version is in [`examples/openai_client_demo.py`](examples/openai_client_demo.py).
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/chat/completions` | Routed, verified chat completion |
+| `GET /v1/models` | Lists the virtual `auto` model |
+
+**Routing hints** (optional headers): `x-router-risk` (`low`, `medium`, `high`),
+`x-router-category` (`extraction`, `summarization`, `reasoning`, `coding`, `tool_use`),
+`x-router-sensitive` (`true`/`false`).
+
+**Safety:** answers are returned only after verification passes, otherwise the client gets a
+`422 router_abstained` error (not a 5xx, so OpenAI SDKs do not retry and spend again). Each
+request has a hard limit (default $0.10 and 10 calls). `GATEWAY_MODE=live` requires
+`GATEWAY_API_KEY` to be set.
+
+Not supported yet: streaming and tool calls (both return a clear `400`).
 
 ### Using real models
 
