@@ -2,15 +2,34 @@ import { useEffect, useState } from "react";
 import { api, ApiError } from "./api";
 import AgentGraph from "./components/AgentGraph";
 import BenchmarkView from "./components/BenchmarkView";
+import ModelsView from "./components/ModelsView";
+import Overview from "./components/Overview";
 import RunForm from "./components/RunForm";
 import Summary from "./components/Summary";
 import TraceDetail from "./components/TraceDetail";
 import type { Health, ModelInfo, RunRequest, RunResponse } from "./types";
 
-type Tab = "run" | "benchmark";
+type Tab = "overview" | "run" | "models" | "benchmark";
+type Theme = "dark" | "light";
+
+const TABS: { id: Tab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "run", label: "Live run" },
+  { id: "models", label: "Models" },
+  { id: "benchmark", label: "Benchmark" },
+];
+
+function initialTheme(): Theme {
+  try {
+    return localStorage.getItem("theme") === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("run");
+  const [tab, setTab] = useState<Tab>("overview");
+  const [theme, setTheme] = useState<Theme>(initialTheme);
   const [health, setHealth] = useState<Health | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [run, setRun] = useState<RunResponse | null>(null);
@@ -43,6 +62,15 @@ export default function App() {
     if (health) api.models().then(setModels).catch(() => setModels([]));
   }, [health]);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("theme", theme);
+    } catch {
+      /* storage can be unavailable; the theme still applies for this visit */
+    }
+  }, [theme]);
+
   const execute = async (request: RunRequest) => {
     setBusy(true);
     setError(null);
@@ -65,17 +93,28 @@ export default function App() {
           <p className="muted">Every agent call goes to the cheapest model that is measured to be good enough.</p>
         </div>
         <div className="header-right">
-          <nav role="tablist">
-            <button role="tab" aria-selected={tab === "run"} onClick={() => setTab("run")}>Live run</button>
-            <button role="tab" aria-selected={tab === "benchmark"} onClick={() => setTab("benchmark")}>Benchmark</button>
+          <nav role="tablist" aria-label="Dashboards">
+            {TABS.map((t) => (
+              <button key={t.id} role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}>
+                {t.label}
+              </button>
+            ))}
           </nav>
           <span className={`status ${health ? "ok" : "bad"}`}>
             {health ? `API v${health.version}` : "Connecting to API…"}
           </span>
+          <button className="icon-btn" aria-label="Toggle light and dark theme"
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
+            {theme === "dark" ? "☀" : "☾"}
+          </button>
         </div>
       </header>
 
-      {tab === "benchmark" ? (
+      {tab === "overview" ? (
+        <Overview health={health} />
+      ) : tab === "models" ? (
+        <ModelsView models={models} />
+      ) : tab === "benchmark" ? (
         <BenchmarkView />
       ) : (
         <main className="layout">
