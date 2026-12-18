@@ -12,6 +12,8 @@ import type { Health, ModelInfo, RunRequest, RunResponse } from "./types";
 type Tab = "overview" | "run" | "models" | "benchmark";
 type Theme = "dark" | "light";
 
+const THEME_STORAGE_KEY = "theme-preference-v2";
+
 const TABS: { id: Tab; label: string }[] = [
   { id: "overview", label: "Overview" },
   { id: "run", label: "Live run" },
@@ -21,9 +23,9 @@ const TABS: { id: Tab; label: string }[] = [
 
 function initialTheme(): Theme {
   try {
-    return localStorage.getItem("theme") === "light" ? "light" : "dark";
+    return localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
@@ -65,7 +67,7 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
-      localStorage.setItem("theme", theme);
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
       /* storage can be unavailable; the theme still applies for this visit */
     }
