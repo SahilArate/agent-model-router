@@ -45,13 +45,27 @@ def main() -> None:
         print(f"  why       : {info['reason']}")
     print(f"\nTotal cost: ${total:.6f}")
 
-    # Unsupported features fail with a normal, catchable OpenAI error.
+    # Streaming works too: the answer is verified first, then streamed.
+    print("\nStreaming: ", end="")
+    stream = client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "Say hello in five words."}],
+        stream=True,
+    )
+    for chunk in stream:
+        if chunk.choices and chunk.choices[0].delta.content:
+            print(chunk.choices[0].delta.content, end="", flush=True)
+    print()
+
+    # Features the gateway cannot honour fail with a normal, catchable OpenAI error.
     try:
         client.chat.completions.create(
-            model="gpt-4o", messages=[{"role": "user", "content": "hi"}], stream=True
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "function", "function": {"name": "f", "parameters": {}}}],
         )
     except openai.BadRequestError as error:
-        print(f"\nStreaming is refused cleanly: {error.message}")
+        print(f"Tool calls are refused cleanly: {error.message}")
 
 
 if __name__ == "__main__":
