@@ -43,11 +43,19 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = False
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
 
     @property
     def requested_max_tokens(self) -> int | None:
         """The output limit the client asked for, whichever field name it used."""
         return self.max_completion_tokens or self.max_tokens
+
+    @property
+    def wants_json(self) -> bool:
+        return bool(self.response_format) and self.response_format.get("type") in {
+            "json_object",
+            "json_schema",
+        }
 
     def unsupported_features(self) -> list[str]:
         """Features the client asked for that the gateway cannot honour yet."""
@@ -84,6 +92,8 @@ class RouterInfo(BaseModel):
     cost_usd: float
     escalations: int
     reason: str
+    verified_by: list[str] = Field(default_factory=list)  # checks that passed
+    judge_used: bool = False  # False means verification cost nothing beyond generation
 
 
 class ChatCompletionResponse(BaseModel):
