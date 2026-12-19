@@ -1,4 +1,4 @@
-"""Runs checks cheapest-first and stops at the first one that does not pass."""
+"""Runs checks cheapest-first. Stops at the first failure, or at a conclusive pass."""
 
 from collections.abc import Sequence
 
@@ -20,4 +20,6 @@ class VerificationPipeline:
             results.append(result)
             if result.status is not CheckStatus.PASS:
                 break
+            if result.conclusive:
+                break  # proven correct: paying for the remaining checks would add nothing
         return VerificationReport(results=tuple(results))
