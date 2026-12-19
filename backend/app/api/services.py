@@ -129,7 +129,14 @@ class Services:
         enabled = [m for m in self.models_for(mode) if m.enabled]
         return max(enabled, key=lambda m: (m.tier.rank, m.input_price_per_mtok), default=None)
 
-    def record_call(self, trace: CallTrace, source: str, mode: Mode) -> None:
+    def record_call(
+        self,
+        trace: CallTrace,
+        source: str,
+        mode: Mode,
+        *,
+        baseline_cost_usd: float | None = None,
+    ) -> None:
         """Log one routed call. A logging failure must never break the request."""
         if not trace.attempts or trace.decision is None:
             return
@@ -145,7 +152,9 @@ class Services:
                     accepted=trace.accepted,
                     cost_usd=trace.cost_usd,
                     baseline_cost_usd=(
-                        best.cost(final.input_tokens, final.output_tokens) if best else 0.0
+                        baseline_cost_usd
+                        if baseline_cost_usd is not None
+                        else (best.cost(final.input_tokens, final.output_tokens) if best else 0.0)
                     ),
                     input_tokens=final.input_tokens,
                     output_tokens=final.output_tokens,
@@ -201,6 +210,18 @@ class Services:
         plan = self._assemble(mode, judge_model)
         workflow = MultiAgentWorkflow(plan.executor, plan.verifiers, max_steps=max_steps)
         return RunPlan(workflow=workflow, judge_model_id=plan.judge_model_id)
+
+    def plan_incumbent(self, mode: Mode) -> RoutedExecutor | None:
+        """An executor that always uses the strongest model: what an app does without a router."""
+        best = self.strongest(mode)
+        if best is None:
+            return None
+        if mode is Mode.LIVE:
+            self.require_keys([best])
+        client = self.mock_client if mode is Mode.MOCK else self.live_client
+        registry = self.registry if mode is Mode.MOCK else self.live_registry
+        router = ModelRouter([best], registry, self.policy_for([best], None))
+        return RoutedExecutor(router, client)
 
     def plan_call(self, mode: Mode, *, judge_model: str | None = None) -> CallPlan:
         """What a single routed call needs, without the multi-agent workflow around it."""

@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.agents.common import VerifierFactory
 from app.api.openai_schemas import (
@@ -33,12 +33,15 @@ from app.api.openai_schemas import (
     ModelList,
     ModelObject,
     RouterInfo,
+    ShadowInfo,
     Usage,
 )
 from app.core.types import AgentRole, RiskLevel, TaskCategory
 from app.guardrails.pii import detect_pii
 from app.llm.types import ChatMessage
+from app.verification.checks import non_empty
 from app.verification.deterministic import checks_for_prompt
+from app.verification.pipeline import VerificationPipeline
 from app.verification.types import CheckStatus
 from app.workflow.spec import CallSpec
 from app.workflow.trace import CallTrace
@@ -51,6 +54,7 @@ RUBRIC = "The answer must correctly and completely respond to the user's request
 HEADER_RISK = "x-router-risk"
 HEADER_CATEGORY = "x-router-category"
 HEADER_SENSITIVE = "x-router-sensitive"
+HEADER_SHADOW = "x-router-shadow"
 
 # The router's message type has three roles. OpenAI's extra roles are folded into them.
 _ROLE_MAP = {
@@ -79,6 +83,7 @@ class GatewayOptions:
     category: TaskCategory = TaskCategory.REASONING
     risk: RiskLevel = RiskLevel.LOW
     contains_sensitive_data: bool = False
+    shadow: bool = False  # answer from the strongest model; only report what the router would do
 
 
 def options_from_headers(headers: Mapping[str, str]) -> GatewayOptions:
@@ -97,18 +102,21 @@ def options_from_headers(headers: Mapping[str, str]) -> GatewayOptions:
                 f"Invalid {name} '{raw}'. Use one of: {allowed}.", param=name
             ) from None
 
-    sensitive_raw = lowered.get(HEADER_SENSITIVE, "").lower()
-    if sensitive_raw not in _TRUE | _FALSE:
-        raise GatewayInputError(
-            f"Invalid {HEADER_SENSITIVE} '{sensitive_raw}'. Use true or false.",
-            param=HEADER_SENSITIVE,
-        )
+    def flag(name: str) -> bool:
+        raw = lowered.get(name, "").lower()
+        if raw not in _TRUE | _FALSE:
+            raise GatewayInputError(f"Invalid {name} '{raw}'. Use true or false.", param=name)
+        return raw in _TRUE
+
+    sensitive = flag(HEADER_SENSITIVE)
+    shadow = flag(HEADER_SHADOW)
 
     defaults = GatewayOptions()
     return GatewayOptions(
         category=pick(HEADER_CATEGORY, TaskCategory) or defaults.category,
         risk=pick(HEADER_RISK, RiskLevel) or defaults.risk,
-        contains_sensitive_data=sensitive_raw in _TRUE,
+        contains_sensitive_data=sensitive,
+        shadow=shadow,
     )
 
 
@@ -157,6 +165,22 @@ def to_call_spec(
     )
 
 
+def to_incumbent_spec(spec: CallSpec) -> CallSpec:
+    """The same call with no judge: what an app does today, before adopting a router."""
+    return replace(spec, pipeline=VerificationPipeline([non_empty()]), judged_pipeline=None)
+
+
+def shadow_info(routed: CallTrace, incumbent: CallTrace) -> ShadowInfo:
+    """Compare the router's trace with the incumbent's, which is what the client received."""
+    return ShadowInfo(
+        router_model_id=routed.attempts[-1].model_id if routed.attempts else "none",
+        router_verified=routed.accepted,
+        router_cost_usd=routed.cost_usd,
+        incumbent_cost_usd=incumbent.cost_usd,
+        would_save_usd=incumbent.cost_usd - routed.cost_usd,
+    )
+
+
 def new_completion_id() -> str:
     return f"chatcmpl-{uuid.uuid4().hex[:24]}"
 
@@ -168,6 +192,7 @@ def to_response(
     completion_id: str | None = None,
     created: int | None = None,
     pii_detected: list[str] | None = None,
+    shadow: ShadowInfo | None = None,
 ) -> ChatCompletionResponse:
     """Build the OpenAI response for an accepted call.
 
@@ -201,6 +226,7 @@ def to_response(
             reason=trace.decision.reason,
             verified_by=[c.name for c in final.checks if c.status is CheckStatus.PASS],
             pii_detected=pii_detected or [],
+            shadow=shadow,
             judge_used=any(c.judge_model is not None for c in final.checks),
         ),
     )
