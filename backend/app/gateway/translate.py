@@ -12,18 +12,22 @@ Design choices:
   gets an explicit error, never an unverified answer.
 """
 
+import re
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 from app.agents.common import VerifierFactory
 from app.api.openai_schemas import (
     AUTO_MODEL,
+    ChatCompletionChunk,
     ChatCompletionMessage,
     ChatCompletionRequest,
     ChatCompletionResponse,
     Choice,
+    ChunkChoice,
+    ChunkDelta,
     ErrorBody,
     ErrorResponse,
     ModelList,
@@ -39,6 +43,7 @@ from app.verification.types import CheckStatus
 from app.workflow.spec import CallSpec
 from app.workflow.trace import CallTrace
 
+STREAM_PIECES_PER_CHUNK = 3
 DEFAULT_MAX_OUTPUT_TOKENS = 1024
 MAX_OUTPUT_TOKENS_CAP = 4096
 RUBRIC = "The answer must correctly and completely respond to the user's request."
@@ -215,3 +220,32 @@ def to_error(trace: CallTrace) -> ErrorResponse:
 def model_list() -> ModelList:
     """What GET /v1/models returns: the single virtual model that means 'let the router pick'."""
     return ModelList(data=[ModelObject(id=AUTO_MODEL)])
+
+
+def to_sse(completion: ChatCompletionResponse, *, include_usage: bool = False) -> Iterator[str]:
+    """Stream an already verified completion as OpenAI server-sent events.
+
+    The router verifies the whole answer before anything is sent, so streaming never exposes
+    an unverified draft. The text is split without losing a character.
+    """
+
+    def event(chunk: ChatCompletionChunk) -> str:
+        return f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+
+    base = {"id": completion.id, "created": completion.created, "model": completion.model}
+    choice = completion.choices[0]
+
+    opening = ChunkDelta(role="assistant", content="")
+    yield event(ChatCompletionChunk(**base, choices=[ChunkChoice(delta=opening)]))
+
+    pieces = re.findall(r"\s*\S+|\s+", choice.message.content)
+    for start in range(0, len(pieces), STREAM_PIECES_PER_CHUNK):
+        text = "".join(pieces[start : start + STREAM_PIECES_PER_CHUNK])
+        piece = ChunkChoice(delta=ChunkDelta(content=text))
+        yield event(ChatCompletionChunk(**base, choices=[piece]))
+
+    closing = ChunkChoice(delta=ChunkDelta(), finish_reason=choice.finish_reason)
+    yield event(ChatCompletionChunk(**base, choices=[closing], router=completion.router))
+    if include_usage:
+        yield event(ChatCompletionChunk(**base, choices=[], usage=completion.usage))
+    yield "data: [DONE]\n\n"

@@ -3,7 +3,7 @@
 The gateway lets any app that already speaks the OpenAI chat API use the router by changing
 only its base URL. Only the fields the router can honour are modelled. Unknown fields are
 accepted and ignored so existing clients keep working. Behaviour the router cannot provide yet
-(streaming, tool calls) is reported through `unsupported_features` so the endpoint can refuse
+(tool calls) is reported through `unsupported_features` so the endpoint can refuse
 it explicitly instead of silently dropping it.
 """
 
@@ -44,6 +44,7 @@ class ChatCompletionRequest(BaseModel):
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
+    stream_options: dict[str, Any] | None = None
 
     @property
     def requested_max_tokens(self) -> int | None:
@@ -57,11 +58,13 @@ class ChatCompletionRequest(BaseModel):
             "json_schema",
         }
 
+    @property
+    def include_usage(self) -> bool:
+        return bool(self.stream_options and self.stream_options.get("include_usage"))
+
     def unsupported_features(self) -> list[str]:
         """Features the client asked for that the gateway cannot honour yet."""
         found = []
-        if self.stream:
-            found.append("stream")
         if self.tools:
             found.append("tools")
         return found
@@ -131,3 +134,26 @@ class ErrorResponse(BaseModel):
     """OpenAI's error envelope, so client libraries can parse our failures."""
 
     error: ErrorBody
+
+
+class ChunkDelta(BaseModel):
+    role: Literal["assistant"] | None = None
+    content: str | None = None
+
+
+class ChunkChoice(BaseModel):
+    index: int = 0
+    delta: ChunkDelta
+    finish_reason: Literal["stop", "length"] | None = None
+
+
+class ChatCompletionChunk(BaseModel):
+    """One server-sent event of a streamed completion."""
+
+    id: str
+    object: Literal["chat.completion.chunk"] = "chat.completion.chunk"
+    created: int
+    model: str
+    choices: list[ChunkChoice]
+    usage: Usage | None = None
+    router: RouterInfo | None = None

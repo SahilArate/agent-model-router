@@ -18,7 +18,7 @@ import secrets
 from fastapi import APIRouter, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.api.openai_schemas import (
     ChatCompletionRequest,
@@ -37,6 +37,7 @@ from app.gateway.translate import (
     to_call_spec,
     to_error,
     to_response,
+    to_sse,
 )
 from app.workflow.budget import Budget
 
@@ -148,4 +149,10 @@ async def chat_completions(
     response.headers["x-router-model"] = completion.model
     response.headers["x-router-mode"] = completion.router.routing_mode
     response.headers["x-router-cost-usd"] = f"{completion.router.cost_usd:.6f}"
+    if body.stream:
+        return StreamingResponse(
+            to_sse(completion, include_usage=body.include_usage),
+            media_type="text/event-stream",
+            headers={k: v for k, v in response.headers.items() if k.startswith("x-router-")},
+        )
     return completion
