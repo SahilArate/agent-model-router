@@ -33,7 +33,8 @@ from app.api.openai_schemas import (
 )
 from app.core.types import AgentRole, RiskLevel, TaskCategory
 from app.llm.types import ChatMessage
-from app.verification.checks import non_empty
+from app.verification.deterministic import checks_for_prompt
+from app.verification.types import CheckStatus
 from app.workflow.spec import CallSpec
 from app.workflow.trace import CallTrace
 
@@ -129,12 +130,14 @@ def to_call_spec(
     request: ChatCompletionRequest, options: GatewayOptions, verifiers: VerifierFactory
 ) -> CallSpec:
     """Describe the client's request as one routed, verified call."""
-    basic, judged = verifiers.build([non_empty()], RUBRIC)
+    messages = to_messages(request)
+    checks = checks_for_prompt(messages[-1].content, wants_json=request.wants_json)
+    basic, judged = verifiers.build(checks, RUBRIC)
     return CallSpec(
         agent=AgentRole.WORKER,
         category=options.category,
         risk=options.risk,
-        messages=to_messages(request),
+        messages=messages,
         pipeline=basic,
         judged_pipeline=judged,
         max_output_tokens=output_limit(request),
@@ -183,6 +186,8 @@ def to_response(
             cost_usd=trace.cost_usd,
             escalations=trace.escalations,
             reason=trace.decision.reason,
+            verified_by=[c.name for c in final.checks if c.status is CheckStatus.PASS],
+            judge_used=any(c.judge_model is not None for c in final.checks),
         ),
     )
 

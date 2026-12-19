@@ -30,6 +30,8 @@ class CheckResult:
     cost_usd: float = 0.0
     judge_model: str | None = None  # set by the judge check: who gave this verdict
     independent: bool | None = None  # judge from a different provider than the worker
+    # A pass that proves the answer is right (not just plausible), so no judge is needed.
+    conclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,10 @@ class VerificationReport:
     @property
     def passed(self) -> bool:
         return bool(self.results) and all(r.status is CheckStatus.PASS for r in self.results)
+
+    @property
+    def conclusive(self) -> bool:
+        return self.passed and any(r.conclusive for r in self.results)
 
     @property
     def has_error(self) -> bool:
