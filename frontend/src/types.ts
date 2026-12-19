@@ -157,3 +157,33 @@ export interface BenchmarkResults {
   routing_mix: Record<string, Record<string, number>>;
   sensitivity: SensitivityRow[];
 }
+
+export interface HistorySummary {
+  requests: number;
+  delivered: number;
+  refused: number;
+  total_spent_usd: number;
+  delivered_cost_usd: number;
+  baseline_cost_usd: number;
+  savings_usd: number;
+  savings_pct: number;
+  judge_skipped_rate: number;
+  escalation_rate: number;
+  by_model: { model_id: string; calls: number }[];
+}
+
+export interface HistoryCall {
+  id: number;
+  created_at: number;
+  source: string;
+  mode: string;
+  model_id: string;
+  routing_mode: string;
+  accepted: boolean;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  escalations: number;
+  judge_used: boolean;
+}
