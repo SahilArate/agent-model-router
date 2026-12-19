@@ -1,11 +1,13 @@
 """Everything the API needs to build and run a workflow, assembled in one place."""
 
+import logging
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
 from app.agents.common import VerifierFactory
 from app.core.config import API_KEY_ENV, Settings, get_settings
+from app.history.store import DEFAULT_HISTORY_PATH, HistoryEntry, HistoryStore
 from app.llm.backends import MockBackend
 from app.llm.client import LLMClient, build_default_client
 from app.llm.simulated import SimulatedLLM
@@ -17,6 +19,9 @@ from app.router.policy import RoutingPolicy
 from app.verification.judge import estimated_judge_cost
 from app.workflow.executor import RoutedExecutor
 from app.workflow.runner import MultiAgentWorkflow
+from app.workflow.trace import CallTrace
+
+logger = logging.getLogger(__name__)
 
 # backend/app/api/services.py -> repository root is three levels above "app"
 _DATA_DIR = Path(__file__).resolve().parents[3] / "data"
@@ -67,6 +72,7 @@ class Services:
     live_registry: CapabilityRegistry = field(default_factory=CapabilityRegistry)
     policy: RoutingPolicy = field(default_factory=RoutingPolicy)
     benchmark_path: Path = DEFAULT_BENCHMARK_PATH
+    history: HistoryStore = field(default_factory=HistoryStore)
 
     def models_for(self, mode: Mode) -> list[ModelProfile]:
         is_mock = mode is Mode.MOCK
@@ -117,6 +123,40 @@ class Services:
         """Routing policy whose verification cost is what one judge call really costs."""
         priced = judge or min(models, key=lambda m: estimated_judge_cost(m))
         return replace(self.policy, verify_cost_usd=estimated_judge_cost(priced))
+
+    def strongest(self, mode: Mode) -> ModelProfile | None:
+        """The model an 'always use the best' setup would pick. The savings baseline."""
+        enabled = [m for m in self.models_for(mode) if m.enabled]
+        return max(enabled, key=lambda m: (m.tier.rank, m.input_price_per_mtok), default=None)
+
+    def record_call(self, trace: CallTrace, source: str, mode: Mode) -> None:
+        """Log one routed call. A logging failure must never break the request."""
+        if not trace.attempts or trace.decision is None:
+            return
+        final = trace.attempts[-1]
+        best = self.strongest(mode)
+        try:
+            self.history.record(
+                HistoryEntry(
+                    source=source,
+                    mode=mode.value,
+                    model_id=final.model_id,
+                    routing_mode=trace.decision.mode.value,
+                    accepted=trace.accepted,
+                    cost_usd=trace.cost_usd,
+                    baseline_cost_usd=(
+                        best.cost(final.input_tokens, final.output_tokens) if best else 0.0
+                    ),
+                    input_tokens=final.input_tokens,
+                    output_tokens=final.output_tokens,
+                    escalations=trace.escalations,
+                    judge_used=any(
+                        c.judge_model is not None for a in trace.attempts for c in a.checks
+                    ),
+                )
+            )
+        except Exception:  # noqa: BLE001 - history is best effort
+            logger.exception("could not record call history")
 
     def _assemble(self, mode: Mode, judge_model: str | None) -> CallPlan:
         """The router, executor and verifiers for a mode. Shared by every entry point."""
@@ -185,4 +225,5 @@ def build_services(settings: Settings | None = None) -> Services:
         settings=settings,
         mock_client=LLMClient(MockBackend(responder=SimulatedLLM())),
         live_client=build_default_client(settings),
+        history=HistoryStore.open_or_memory(DEFAULT_HISTORY_PATH),
     )

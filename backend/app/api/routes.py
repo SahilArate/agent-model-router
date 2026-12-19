@@ -3,7 +3,7 @@
 import json
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app import __version__
 from app.api.schemas import HealthOut, ModelOut, RunRequest, RunResponse
@@ -54,6 +54,8 @@ async def run_workflow(body: RunRequest, services: ServicesDep) -> RunResponse:
     )
     budget = Budget(max_cost_usd=body.max_cost_usd, max_calls=body.max_calls)
     result = await plan.workflow.run(body.task, options, budget)
+    for trace in result.traces:
+        services.record_call(trace, "run", body.mode)
     response = run_response(result, budget, body.mode)
     response.judge_model = plan.judge_model_id
     return response
@@ -69,3 +71,16 @@ def benchmark_results(services: ServicesDep) -> dict[str, Any]:
             detail="no benchmark results yet; run: python -m app.benchmark.cli",
         )
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+@router.get("/history/summary")
+def history_summary(services: ServicesDep) -> dict[str, Any]:
+    """Totals and savings across everything routed so far. No prompts are stored."""
+    return services.history.summary()
+
+
+@router.get("/history/recent")
+def history_recent(
+    services: ServicesDep, limit: Annotated[int, Query(ge=1, le=200)] = 50
+) -> list[dict[str, Any]]:
+    return services.history.recent(limit)
