@@ -119,7 +119,6 @@ def test_when_nothing_can_be_verified_the_client_gets_a_422_not_a_bad_answer():
 @pytest.mark.parametrize(
     ("extra", "param"),
     [
-        ({"stream": True}, "stream"),
         ({"tools": [{"type": "function", "function": {"name": "f"}}]}, "tools"),
     ],
 )

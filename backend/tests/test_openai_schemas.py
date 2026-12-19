@@ -72,11 +72,11 @@ def test_message_text_handles_string_parts_and_missing_content():
     assert parts.text() == "first\nsecond"
 
 
-def test_streaming_and_tools_are_reported_as_unsupported():
-    assert request(stream=True).unsupported_features() == ["stream"]
+def test_only_tools_are_reported_as_unsupported():
+    assert request(stream=True).unsupported_features() == []
     tool = {"type": "function", "function": {"name": "f"}}
     assert request(tools=[tool]).unsupported_features() == ["tools"]
-    assert request(stream=True, tools=[tool]).unsupported_features() == ["stream", "tools"]
+    assert request(stream=True, tools=[tool]).unsupported_features() == ["tools"]
 
 
 def test_an_empty_tools_list_is_not_treated_as_tool_use():
