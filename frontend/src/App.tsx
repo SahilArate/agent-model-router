@@ -4,18 +4,20 @@ import AgentGraph from "./components/AgentGraph";
 import BenchmarkView from "./components/BenchmarkView";
 import ModelsView from "./components/ModelsView";
 import Overview from "./components/Overview";
+import SavingsView from "./components/SavingsView";
 import RunForm from "./components/RunForm";
 import Summary from "./components/Summary";
 import TraceDetail from "./components/TraceDetail";
 import type { Health, ModelInfo, RunRequest, RunResponse } from "./types";
 
-type Tab = "overview" | "run" | "models" | "benchmark";
+type Tab = "overview" | "savings" | "run" | "models" | "benchmark";
 type Theme = "dark" | "light";
 
 const THEME_STORAGE_KEY = "theme-preference-v2";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "overview", label: "Overview" },
+  { id: "savings", label: "Savings" },
   { id: "run", label: "Live run" },
   { id: "models", label: "Models" },
   { id: "benchmark", label: "Benchmark" },
@@ -114,6 +116,8 @@ export default function App() {
 
       {tab === "overview" ? (
         <Overview health={health} />
+      ) : tab === "savings" ? (
+        <SavingsView />
       ) : tab === "models" ? (
         <ModelsView models={models} />
       ) : tab === "benchmark" ? (

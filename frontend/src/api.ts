@@ -1,4 +1,12 @@
-import type { BenchmarkResults, Health, ModelInfo, RunRequest, RunResponse } from "./types";
+import type {
+  BenchmarkResults,
+  Health,
+  HistoryCall,
+  HistorySummary,
+  ModelInfo,
+  RunRequest,
+  RunResponse,
+} from "./types";
 
 const BASE = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
@@ -35,4 +43,6 @@ export const api = {
     request<RunResponse>("/run", { method: "POST", body: JSON.stringify(body) }),
   models: () => request<ModelInfo[]>("/models"),
   benchmark: () => request<BenchmarkResults>("/benchmark"),
+  historySummary: () => request<HistorySummary>("/history/summary"),
+  historyRecent: (limit = 25) => request<HistoryCall[]>(`/history/recent?limit=${limit}`),
 };

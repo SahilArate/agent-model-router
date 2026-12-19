@@ -136,6 +136,7 @@ async def chat_completions(
         max_calls=services.settings.gateway_max_calls,
     )
     trace = await plan.executor.run(spec, budget)
+    services.record_call(trace, "gateway", Mode(services.settings.gateway_mode))
     if not trace.accepted:
         return JSONResponse(status_code=422, content=to_error(trace).model_dump())
 
@@ -145,4 +146,3 @@ async def chat_completions(
     response.headers["x-router-mode"] = completion.router.routing_mode
     response.headers["x-router-cost-usd"] = f"{completion.router.cost_usd:.6f}"
     return completion
-    
