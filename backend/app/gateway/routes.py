@@ -13,6 +13,7 @@ Safety rules:
 - Live mode (real money) refuses to run unless GATEWAY_API_KEY is set.
 """
 
+import asyncio
 import secrets
 
 from fastapi import APIRouter, Request, Response
@@ -34,8 +35,10 @@ from app.gateway.translate import (
     model_list,
     options_from_headers,
     pii_kinds,
+    shadow_info,
     to_call_spec,
     to_error,
+    to_incumbent_spec,
     to_response,
     to_sse,
 )
@@ -133,17 +136,39 @@ async def chat_completions(
             503, str(exc), code="gateway_unavailable", error_type="server_error"
         )
 
+    mode = Mode(services.settings.gateway_mode)
     budget = Budget(
         max_cost_usd=services.settings.gateway_max_cost_usd,
         max_calls=services.settings.gateway_max_calls,
     )
-    trace = await plan.executor.run(spec, budget)
-    services.record_call(trace, "gateway", Mode(services.settings.gateway_mode))
+    shadow = None
+    if options.shadow:
+        incumbent = services.plan_incumbent(mode)
+        if incumbent is None:
+            return error_response(
+                503, "No model is available for shadow mode.", code="gateway_unavailable",
+                error_type="server_error",
+            )
+        twin = Budget(max_cost_usd=budget.max_cost_usd, max_calls=budget.max_calls)
+        routed, trace = await asyncio.gather(
+            plan.executor.run(spec, budget), incumbent.run(to_incumbent_spec(spec), twin)
+        )
+        if trace.accepted:
+            shadow = shadow_info(routed, trace)
+            services.record_call(
+                routed, "shadow", mode, baseline_cost_usd=trace.cost_usd
+            )
+    else:
+        trace = await plan.executor.run(spec, budget)
+        services.record_call(trace, "gateway", mode)
     if not trace.accepted:
         return JSONResponse(status_code=422, content=to_error(trace).model_dump())
 
     completion = to_response(
-        trace, max_output_tokens=spec.max_output_tokens, pii_detected=pii_kinds(body)
+        trace,
+        max_output_tokens=spec.max_output_tokens,
+        pii_detected=pii_kinds(body),
+        shadow=shadow,
     )
     # The same facts as the `router` block, readable without parsing the body.
     response.headers["x-router-model"] = completion.model

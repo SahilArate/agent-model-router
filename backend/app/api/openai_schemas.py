@@ -87,6 +87,16 @@ class Usage(BaseModel):
     total_tokens: int
 
 
+class ShadowInfo(BaseModel):
+    """What the router WOULD have done. The client received the incumbent's answer instead."""
+
+    router_model_id: str
+    router_verified: bool
+    router_cost_usd: float
+    incumbent_cost_usd: float
+    would_save_usd: float  # negative when the router would have cost more
+
+
 class RouterInfo(BaseModel):
     """Extra, non-standard block that explains the routing. OpenAI clients ignore it."""
 
@@ -96,6 +106,7 @@ class RouterInfo(BaseModel):
     escalations: int
     reason: str
     verified_by: list[str] = Field(default_factory=list)  # checks that passed
+    shadow: ShadowInfo | None = None
     pii_detected: list[str] = Field(default_factory=list)  # kinds only, never values
     judge_used: bool = False  # False means verification cost nothing beyond generation
 
