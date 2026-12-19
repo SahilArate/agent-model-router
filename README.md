@@ -222,7 +222,7 @@ The weaker judge was weakest on coding (2/8 caught), which is where verification
 | `gpt-oss-120b` alone, no judge | $0.000201 | 19/20 |
 | Router with the `flash-lite` judge | $0.000248 | 59/60 |
 
-The router gave the most correct answers, but on coding the judge call cost more than simply using the strong model. This confirms the sensitivity table above: the judge is part of the system and has to be measured. The next step is to run free deterministic checks (execute code, check arithmetic) before any paid judge.
+The router gave the most correct answers, but on coding the judge call cost more than simply using the strong model. This confirms the sensitivity table above: the judge is part of the system and has to be measured. The gateway now runs free deterministic checks first (arithmetic, Python syntax, JSON), and a proven answer skips the judge entirely.
 
 **What went wrong, and what it taught.** On one task the judge rejected a correct answer, so the router escalated and the stronger model returned an empty reply. That led to a cut-off in the token budget being the more likely cause of many escalations. Details are in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
 
