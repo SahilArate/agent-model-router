@@ -93,6 +93,7 @@ class RouterInfo(BaseModel):
     escalations: int
     reason: str
     verified_by: list[str] = Field(default_factory=list)  # checks that passed
+    pii_detected: list[str] = Field(default_factory=list)  # kinds only, never values
     judge_used: bool = False  # False means verification cost nothing beyond generation
 
 

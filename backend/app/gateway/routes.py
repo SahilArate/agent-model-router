@@ -33,6 +33,7 @@ from app.gateway.translate import (
     GatewayInputError,
     model_list,
     options_from_headers,
+    pii_kinds,
     to_call_spec,
     to_error,
     to_response,
@@ -140,7 +141,9 @@ async def chat_completions(
     if not trace.accepted:
         return JSONResponse(status_code=422, content=to_error(trace).model_dump())
 
-    completion = to_response(trace, max_output_tokens=spec.max_output_tokens)
+    completion = to_response(
+        trace, max_output_tokens=spec.max_output_tokens, pii_detected=pii_kinds(body)
+    )
     # The same facts as the `router` block, readable without parsing the body.
     response.headers["x-router-model"] = completion.model
     response.headers["x-router-mode"] = completion.router.routing_mode

@@ -32,6 +32,7 @@ from app.api.openai_schemas import (
     Usage,
 )
 from app.core.types import AgentRole, RiskLevel, TaskCategory
+from app.guardrails.pii import detect_pii
 from app.llm.types import ChatMessage
 from app.verification.deterministic import checks_for_prompt
 from app.verification.types import CheckStatus
@@ -121,6 +122,11 @@ def to_messages(request: ChatCompletionRequest) -> tuple[ChatMessage, ...]:
     return tuple(converted)
 
 
+def pii_kinds(request: ChatCompletionRequest) -> list[str]:
+    """The kinds of personal data in the client's messages (never the values)."""
+    return detect_pii("\n".join(message.text() for message in request.messages))
+
+
 def output_limit(request: ChatCompletionRequest) -> int:
     """The output budget for the call: what the client asked for, within the gateway's cap."""
     return min(request.requested_max_tokens or DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CAP)
@@ -141,7 +147,8 @@ def to_call_spec(
         pipeline=basic,
         judged_pipeline=judged,
         max_output_tokens=output_limit(request),
-        contains_sensitive_data=options.contains_sensitive_data,
+        # Personal data in the prompt forces the sensitive-data rule, whatever the client said.
+        contains_sensitive_data=options.contains_sensitive_data or bool(pii_kinds(request)),
     )
 
 
@@ -155,6 +162,7 @@ def to_response(
     max_output_tokens: int,
     completion_id: str | None = None,
     created: int | None = None,
+    pii_detected: list[str] | None = None,
 ) -> ChatCompletionResponse:
     """Build the OpenAI response for an accepted call.
 
@@ -187,6 +195,7 @@ def to_response(
             escalations=trace.escalations,
             reason=trace.decision.reason,
             verified_by=[c.name for c in final.checks if c.status is CheckStatus.PASS],
+            pii_detected=pii_detected or [],
             judge_used=any(c.judge_model is not None for c in final.checks),
         ),
     )
