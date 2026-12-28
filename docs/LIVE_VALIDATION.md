@@ -49,6 +49,11 @@ A 60-task coding run (600-token budget) escalated 6 tasks. The clearest exhibit,
 
 So the cheaper model was escalated because the judge rejected it, and the judge was mistaken. The same 60 tasks rerun with a 1,500-token budget gave 59/60 correct, **0 escalations** and no truncated replies. The 600-token budget cut off some replies of these reasoning models, which probably explains most of the first run's escalations; per-attempt truncation was not recorded then, so this is consistent with the evidence rather than proven. The judge's mistake on `coding-0077` also did not repeat, which shows judge verdicts vary between runs.
 
+The current trace tool records whether each attempt used the entire output-token budget,
+including in the summary as `truncated_attempts`. The historical 600-token run predates that
+field, so its truncation explanation is consistent with the evidence but not directly proven by
+the saved attempt records.
+
 ### Changing the judge: measured head to head
 
 Both judges saw the same 80 items (40 tasks, each with its correct answer and a plausible wrong one). The wrong answers are synthetic, so this is a controlled test, not a sample of any model's real mistakes.
@@ -120,4 +125,19 @@ python -m app.profiling.trace_cli --workers groq-gpt-oss-20b groq-gpt-oss-120b -
 python -m app.profiling.judge_cli --judges groq-gpt-oss-120b gemini-3.5-flash-lite --yes
 ```
 
-Saved results, all under `data/`: `live_capability_profiles.json`, `live_profile_report.json`, `live_profile_runs.jsonl`, `live_routing_trace*.json`, `live_judge_eval.json`.
+Saved results, all under `data/`: `live_capability_profiles.json`, `live_profile_report.json`,
+`live_profile_runs.jsonl`, `live_routing_trace*.json`, `live_routing_trace*.jsonl`,
+`live_judge_eval.json`.
+
+The trace report also contains:
+
+- `categories`, `max_tokens`, `risk` and `seed` for the exact run configuration;
+- `baselines`: each worker alone on the same task types, from the profiling log;
+- `summary.truncated_attempts`: how many replies used the whole token budget;
+- `summary.judge`: catch rate, false-reject rate and unusable verdict count;
+- `tasks`: per-task routing mode, attempts, checks, escalation steps, correctness and cost.
+
+`--categories` restricts the task types and `--label` adds a suffix to both the JSON and JSONL
+output names. `--risk`, `--max-tokens`, `--max-cost`, `--max-calls`, `--rpm` and `--tpm`
+control the run; tasks already present in `live_profile_runs.jsonl` are skipped so the trace
+uses held-out prompts.

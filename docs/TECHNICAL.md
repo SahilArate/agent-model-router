@@ -33,8 +33,11 @@ backend/
     verification/      deterministic checks, LLM judge, pipeline, accept/escalate/abstain
     llm/               LLM client, backends (mock, LiteLLM), simulated LLM, errors
     agents/            planner, worker, synthesizer, shared verifier factory
+    guardrails/        prompt-based personal-data detection
     workflow/          executor (one routed call), runner (multi-agent flow), budget, traces
     api/               FastAPI app factory, routes, schemas, serializers, services
+    gateway/           OpenAI-compatible endpoints and request/response translation
+    history/           SQLite request log and savings summary
     benchmark/         simulated world, tasks, grading, runner, statistics, CLI
     profiling/         live model profiling, judge evaluation, rate limiting, trace runs
   tests/               pytest suite
@@ -100,6 +103,18 @@ docs/                  documentation
 - `Budget`: cost and call limits checked before every call.
 - `CallTrace`, `AttemptTrace`, `WorkflowResult`: everything that happened, for the dashboard.
 
+**Guardrails** (`guardrails/`)
+- `detect_pii`: finds common email, phone, card, SSN, Aadhaar and PAN formats. It returns only
+  the kinds found, never the values.
+- The gateway forces sensitive-data routing whenever personal data is detected, even if the
+  client did not send `x-router-sensitive`.
+
+**History** (`history/`)
+- `HistoryStore`: a local SQLite log of routed calls. Prompts and answers are never stored.
+- `Services.record_call`: records source, mode, model, routing mode, cost, baseline cost,
+  tokens, escalations and whether a judge ran. A history write failure is best effort and does
+  not fail the caller.
+
 ## HTTP API
 
 | Method | Path | Purpose |
@@ -108,6 +123,8 @@ docs/                  documentation
 | GET | `/models` | Every model in the catalog, including disabled ones |
 | POST | `/run` | Run the multi-agent workflow and return the full trace |
 | GET | `/benchmark` | The latest saved benchmark results (404 if none) |
+| GET | `/history/summary` | Totals and savings across delivered calls |
+| GET | `/history/recent` | Latest calls, with no prompts or answers |
 
 `POST /run` body (`RunRequest`):
 
@@ -153,6 +170,7 @@ Written to `data/` at the repository root:
 | `live_capability_profiles.json` | profiling CLI | profiles of real models (live mode) |
 | `live_profile_report.json` | profiling CLI | profiling summary |
 | `live_judge_eval.json` | judge CLI | judge comparison |
+| `history.sqlite` | API and gateway calls | local request log and savings summary |
 
 Simulated and live profiles are loaded into two separate registries on purpose.
 
@@ -184,10 +202,11 @@ Live profiling is built to be safe on free tiers (`profiling/`):
 
 ## Testing
 
-The suite lives in `backend/tests/` (about 225 test functions) and runs fully offline with the
+The suite lives in `backend/tests/` (about 360 test functions) and runs fully offline with the
 mock backend. Areas covered: Beta maths, capability registry, constraints, router, cascade
 maths, policy, verification, executor, workflow, LLM client, simulated LLM, benchmark,
-profiling, judge evaluation, API and configuration.
+profiling, judge evaluation, API, configuration, PII detection, history, streaming and the
+OpenAI-compatible gateway.
 
 The API app is created through `create_app(services)`, so tests pass their own `Services` and
 never touch real providers.
@@ -211,13 +230,29 @@ Floors should be tuned on validation data, not on the test split.
 
 `app/gateway/` lets OpenAI clients use the router unchanged.
 
-- `api/openai_schemas.py`: request, response and error models (unknown request fields are ignored; streaming and tools are reported as unsupported).
+- `api/openai_schemas.py`: request, response and error models (unknown request fields are ignored;
+  tool calls are reported as unsupported).
 - `gateway/translate.py`: pure functions that turn an OpenAI request into a `CallSpec` and an accepted `CallTrace` into a completion. The client's `model` is ignored; routing hints come from `x-router-*` headers. `usage` describes the delivered answer, while the `router` block holds the total cost including rejected attempts.
-- `gateway/routes.py`: `POST /v1/chat/completions` and `GET /v1/models`, bearer-key check, OpenAI-format errors under `/v1`, per-request budget. A refused call returns `422` on purpose, because OpenAI SDKs retry 5xx errors.
+- `gateway/routes.py`: `POST /v1/chat/completions` and `GET /v1/models`, bearer-key check,
+  OpenAI-format errors under `/v1`, per-request budget and server-sent-event streaming. A
+  refused call returns `422` on purpose, because OpenAI SDKs retry 5xx errors.
 - `Services.plan_call` builds the executor and verifiers; `plan_run` reuses the same assembly.
 
 Settings: `GATEWAY_MODE`, `GATEWAY_API_KEY`, `GATEWAY_MAX_COST_USD`, `GATEWAY_MAX_CALLS`.
-Known limits: no streaming or tool calls; the judge sees only the last message of a conversation; the category defaults to `reasoning` unless the client sends `x-router-category`.
+
+The gateway also supports:
+
+- `stream: true`: the full answer is verified before it is split into SSE chunks. The first
+  chunk is a role-only chunk, the last includes the router block, and `stream_options`
+  `include_usage` adds a usage chunk.
+- `x-router-shadow: true`: run the routed answer beside the strongest-model incumbent, but
+  return the incumbent answer. The response's `router.shadow` block reports the routed model,
+  its verification result, both costs and `would_save_usd`.
+- Personal-data detection: email, phone, card, SSN, Aadhaar and PAN formats force sensitive-data
+  routing. The response reports only the kinds found, never the values.
+
+Known limits: no tool calls; the judge sees only the last message of a conversation; the category
+defaults to `reasoning` unless the client sends `x-router-category`.
 
 ## Known limits
 
@@ -226,6 +261,8 @@ Known limits: no streaming or tool calls; the judge sees only the last message o
 - The multi-agent workflow runs steps one after another (no parallel workers).
 - No authentication or rate limiting on the API.
 - Results and profiles are stored as JSON files, not in a database.
+- Request history is stored in a local SQLite file (`data/history.sqlite`) and is not a database
+  of record. It can be reset on an ephemeral host.
 
 ## Dashboard (frontend)
 
@@ -245,12 +282,15 @@ model was chosen.
 ```
 frontend/src/
   main.tsx               entry point
-  App.tsx                tabs (Live run, Benchmark), API health polling, run state
-  api.ts                 typed fetch wrapper: health, models, run, benchmark
+  App.tsx                tabs (Overview, Savings, Live run, Models, Benchmark), health polling
+  api.ts                 typed fetch wrapper: health, models, run, benchmark, history
   types.ts               TypeScript types that mirror backend/app/api/schemas.py
   format.ts              money, percent and time formatting helpers
   styles.css
   components/
+    Overview.tsx         headline benchmark results and system explanation
+    SavingsView.tsx      SQLite history, savings, model mix and recent calls
+    ModelsView.tsx       catalog table, including disabled models
     RunForm.tsx          task, mode, judge, risk, category, budget, sensitive data
     Summary.tsx          outcome, cost, budget used, calls, escalations, latency tiles
     AgentGraph.tsx       planner, workers and synthesizer as a clickable graph
@@ -264,6 +304,8 @@ frontend/src/
   hosting that sleeps when idle.
 - Running a workflow sends `POST /run` and stores the whole trace. Clicking an agent in the
   graph shows that call's routing decision, escalation reasons and verification checks.
+- The Overview tab loads `GET /benchmark`; the Savings tab loads `/history/summary` and
+  `/history/recent`; the Models tab loads `GET /models`.
 - `types.ts` is copied by hand from the backend schemas, so change both together.
 
 ### Configuration and commands

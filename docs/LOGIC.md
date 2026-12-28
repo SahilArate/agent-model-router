@@ -47,6 +47,11 @@ A model is removed before any cost or quality reasoning if it breaks any of thes
 - tools or structured output are needed and the model does not support them
 - the worst-case cost (full output allowance, no cache hits) exceeds the call's budget
 
+The gateway adds one more hard rule before routing: if personal data is detected in the
+conversation (email, phone, card, SSN, Aadhaar or PAN), the call is forced to
+`contains_sensitive_data`, so only models approved for sensitive data can be considered. The
+detector returns kinds only; it does not redact or log the values.
+
 Every rejection keeps its reasons, so the dashboard can show *why* a model was not considered.
 If nothing survives, the call is not made and the workflow abstains.
 
@@ -142,13 +147,22 @@ Every generated answer goes through a **verification pipeline**
 
 - **Deterministic checks** cost nothing and cannot share a model's blind spots: non-empty,
   schema validation (for example the planner must return valid JSON steps), required phrases,
-  regex, length limits.
+  regex, length limits, valid JSON, fenced Python syntax, and exact arithmetic for short,
+  clearly worded calculations.
 - **LLM judge** (optional, costs money): a different model grades the answer against a rubric.
+
+The pipeline stops at the first failure. It also stops at a **conclusive** pass: an exact
+arithmetic match proves the answer, so the remaining checks and the paid judge are skipped.
+Checks that do not apply pass quietly and leave the decision to the next check.
 
 Each agent call carries two pipelines: a basic one (deterministic only) and a judged one
 (deterministic plus judge). The router decides which one to use through the flag
 `requires_independent_verifier`. It is true when risk is above low, or when the chosen model was
 not proven. So the decision to pay for a judge is made in one place.
+
+The gateway builds the same two pipelines from the last user prompt. It additionally adds a JSON
+check when the client asked for JSON output, a Python-syntax check for fenced Python, and an
+arithmetic check when the prompt contains one unambiguous expression.
 
 ### Judge selection
 

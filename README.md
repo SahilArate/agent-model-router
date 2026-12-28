@@ -8,9 +8,11 @@
 
 When several agents cooperate inside one application, each of them makes LLM calls with very different needs. A planner that must emit valid JSON, a worker extracting a number from an invoice, and a synthesizer writing a final answer do not need the same model. Sending everything to the strongest model wastes money. Sending everything to the cheapest model ships wrong answers. This project is a routing layer that decides, per call, which model to use, checks the result, and escalates only when the evidence says it must.
 
-It is built as a working system rather than a diagram: a routing engine, a verification pipeline, a bounded multi-agent workflow, an HTTP API, a live dashboard, and a reproducible benchmark that measures whether the routing actually helps.
+It is built as a working system rather than a diagram: a routing engine, a verification pipeline, a bounded multi-agent workflow, an OpenAI-compatible gateway, an HTTP API, a live dashboard, and a reproducible benchmark that measures whether the routing actually helps.
 
 ![Dashboard: a live run showing each agent, the model it received and why](docs/images/dashboard-run.png)
+
+**Live demo:** [agent-model-router.vercel.app](https://agent-model-router.vercel.app) (the API runs on free hosting and sleeps when idle, so the first request can take up to a minute).
 
 ### At a glance
 
@@ -21,13 +23,25 @@ It is built as a working system rather than a diagram: a routing engine, a verif
 | **Wrong answers shipped** | 1.0%, against 32% for cheap-only | Judge `gpt-oss-120b` caught 39/39 wrong answers; `gemini-3.5-flash-lite` caught 73% |
 
 The real-model column is small (20 to 60 tasks per run, free-tier models) and is reported with its limits in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
+
+### What's inside
+
+- **Evidence-based routing:** the cheapest model whose measured quality lower bound clears the risk floor.
+- **Verified answers only:** free deterministic checks first (arithmetic, Python syntax, JSON), then an independent judge. A proven answer skips the judge.
+- **OpenAI-compatible gateway:** change one `base_url`. Supports streaming, API-key auth and a hard cost limit per request.
+- **Shadow mode:** keep your current model's answers while the router reports what it would have saved.
+- **PII guardrail:** prompts containing emails, phone numbers, cards, Aadhaar or PAN only go to models approved for sensitive data.
+- **Savings dashboard:** every call is logged (numbers only, never prompts) and compared with always using the strongest model.
+- **Dashboards:** Overview, Savings, Live run, Models and Benchmark, in a dark or light theme.
+- **Docker Compose, a 3-job CI pipeline and 360+ automated tests.**
+
 ---
 
 ## Contents
 
 - [Agent Model Router](#agent-model-router)
     - [At a glance](#at-a-glance)
-  - [The real-model column is small (20 to 60 tasks per run, free-tier models) and is reported with its limits in `docs/LIVE_VALIDATION.md`.](#the-real-model-column-is-small-20-to-60-tasks-per-run-free-tier-models-and-is-reported-with-its-limits-in-docslive_validationmd)
+    - [What's inside](#whats-inside)
   - [Contents](#contents)
   - [1. The problem](#1-the-problem)
   - [2. The approach in one page](#2-the-approach-in-one-page)
@@ -40,13 +54,19 @@ The real-model column is small (20 to 60 tasks per run, free-tier models) and is
     - [The saving depends on the judge, and the benchmark shows it](#the-saving-depends-on-the-judge-and-the-benchmark-shows-it)
     - [Results on real models](#results-on-real-models)
   - [6. Quick start](#6-quick-start)
-  - [Run with Docker](#run-with-docker)
-  - [Use it as a drop-in OpenAI replacement](#use-it-as-a-drop-in-openai-replacement)
-    - [Using real models](#using-real-models)
-  - [7. Repository layout](#7-repository-layout)
-  - [8. API](#8-api)
-  - [9. Honest limitations](#9-honest-limitations)
-  - [10. Further reading](#10-further-reading)
+  - [7. OpenAI-compatible gateway](#7-openai-compatible-gateway)
+    - [Safety rules](#safety-rules)
+    - [Verification order](#verification-order)
+    - [PII guardrail](#pii-guardrail)
+    - [Shadow mode](#shadow-mode)
+    - [Streaming](#streaming)
+    - [Request history](#request-history)
+  - [8. Using real models](#8-using-real-models)
+  - [9. Repository layout](#9-repository-layout)
+  - [10. API](#10-api)
+  - [11. Configuration](#11-configuration)
+  - [12. Honest limitations](#12-honest-limitations)
+  - [13. Further reading](#13-further-reading)
 
 ---
 
@@ -87,7 +107,7 @@ Risk changes the strategy, not just a threshold. Low-risk work may start cheap a
 
 ![System architecture](docs/images/architecture.png)
 
-The design has one rule that everything else depends on: **no agent talks to a model directly**. Every call goes through the routed executor, which routes, generates, verifies and decides, under a budget. That single choke point is what makes cost, quality and safety enforceable instead of aspirational.
+The design has one rule that everything else depends on: **no agent talks to a model directly**. Every call goes through the routed executor, which routes, generates, verifies and decides, under a budget. That single choke point is what makes cost, quality and safety enforceable instead of aspirational. The OpenAI-compatible gateway uses the same executor, so outside applications get the same guarantees.
 
 ### What each layer is responsible for
 
@@ -100,6 +120,8 @@ The design has one rule that everything else depends on: **no agent talks to a m
 | Verification | Decides whether an output is acceptable | Separating "generate" from "judge" is what makes cheap-first safe. |
 | Routed executor | The bounded loop: route, generate, verify, accept, escalate or abstain | The only code allowed to call a model, so no call can bypass routing or budgeting. |
 | Workflow and agents | Planner, workers, synthesizer, context compression between hops | The application a real team would already have; routing plugs in underneath it. |
+| Gateway | Translates the OpenAI chat format to routed calls and back, with auth, limits and guardrails | Lets any existing OpenAI client use the router without code changes. |
+| History | Logs each call's model, cost and baseline (never prompts) | Turns "it saves money" into a number you can read. |
 | Benchmark | Measures all of the above against ground truth, with significance tests | Without measurement the routing is just another opinion. |
 
 ### One call, step by step
@@ -162,9 +184,8 @@ E[cost] = c_cheap + c_verify + P(escalate) · (c_strong + c_verify)
 and only beats going directly to the stronger model when that is smaller than `c_strong + c_verify`. The router evaluates this with the measured failure rate of the cheap model and skips the cheap step when it would lose.
 
 ## 5. Results
-- [Results on real models](#results-on-real-models)
 
-The benchmark runs five strategies on the same tasks and scores every answer against exact ground truth.
+The benchmark runs five strategies on the same tasks and scores every answer against exact ground truth. After the simulated results below, [real-model results](#results-on-real-models) show where the method meets reality.
 
 > **What is simulated.** The models are simulated: their skill per task category and difficulty, and the judge's accuracy, are stated assumptions in [`world.py`](backend/app/benchmark/world.py) and [`verifiers.py`](backend/app/benchmark/verifiers.py). The results therefore show that the *method* works and how it behaves, not how any specific commercial model performs. The harness is the same one real models plug into.
 
@@ -222,28 +243,38 @@ The weaker judge was weakest on coding (2/8 caught), which is where verification
 | `gpt-oss-120b` alone, no judge | $0.000201 | 19/20 |
 | Router with the `flash-lite` judge | $0.000248 | 59/60 |
 
-The router gave the most correct answers, but on coding the judge call cost more than simply using the strong model. This confirms the sensitivity table above: the judge is part of the system and has to be measured. The gateway now runs free deterministic checks first (arithmetic, Python syntax, JSON), and a proven answer skips the judge entirely.
+The router gave the most correct answers, but on coding the judge call cost more than simply using the strong model. This confirms the sensitivity table above: the judge is part of the system and has to be measured. That finding led to the gateway's [free deterministic checks](#verification-order): arithmetic, Python syntax and JSON are verified at no cost, and a proven answer skips the judge entirely.
 
-**What went wrong, and what it taught.** On one task the judge rejected a correct answer, so the router escalated and the stronger model returned an empty reply. That led to a cut-off in the token budget being the more likely cause of many escalations. Details are in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
+**What went wrong, and what it taught.** On one task the judge rejected a correct answer, so the router escalated and the stronger model returned an empty reply. That pointed to the token budget being cut off as the more likely cause of many escalations. Details are in [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md).
 
 *Limits:* 20 to 60 tasks per run, one synthetic task family with exact answers, synthetic wrong answers in the judge test, and free-tier models whose availability shaped the setup.
 
 ## 6. Quick start
 
-Requirements: Python 3.11+, Node 20+.
+Requirements: Python 3.11+, Node 20+. Run all backend commands from the `backend/` folder. The `python -m` form works everywhere, including locked-down Windows machines that block `.exe` launchers.
 
-**Backend** (from the repository root, Windows `cmd` shown; on macOS or Linux use `source .venv/bin/activate`):
+**Backend** (Windows `cmd` shown; on macOS or Linux activate with `source .venv/bin/activate`):
 
 ```
 cd backend
 python -m venv .venv
 .venv\Scripts\activate
-pip install -e ".[dev]"
-pytest -q
-uvicorn app.main:app --reload
+python -m pip install -e ".[dev]"
+python -m pytest -q
+python -m uvicorn app.main:app --reload
 ```
 
 API docs open at http://localhost:8000/docs.
+
+**Dashboard:**
+
+```
+cd frontend
+npm ci
+npm run dev
+```
+
+Open http://localhost:5173. The Live run tab uses simulated models, so it is free and works offline.
 
 **Reproduce the benchmark** (about 45 seconds, writes `data/benchmark_results.json` and `data/capability_profiles.json`):
 
@@ -254,17 +285,7 @@ python -m app.benchmark.cli
 
 Options: `--tasks 1000 --repeats 5 --seed 0 --no-sensitivity`. The run is fully deterministic for a given seed.
 
-**Dashboard:**
-
-```
-cd frontend
-npm install
-npm run dev
-```
-
-Open http://localhost:5173. The Live run tab uses simulated models, so it is free and works offline.
-
-## Run with Docker
+**Run everything with Docker:**
 
 ```bash
 copy backend\.env.example backend\.env   # optional: add API keys for live mode (Windows)
@@ -277,13 +298,13 @@ docker compose up --build
 | Dashboard | http://localhost:5173 |
 | API | http://localhost:8000 (interactive docs at `/docs`) |
 
-Simulated mode needs no API keys. The first build is slow because `litellm` is a large
-dependency; later builds reuse the cache. Stop everything with `docker compose down`.
+Simulated mode needs no API keys. The first build is slow because `litellm` is a large dependency; later builds reuse the cache. Stop everything with `docker compose down`.
 
-## Use it as a drop-in OpenAI replacement
+**Dashboards:** *Overview* (headline results), *Savings* (cost of real traffic against always-strongest; click "Generate sample traffic" to fill it), *Live run* (every agent, its model and why), *Models* (the catalog) and *Benchmark* (the full statistics). A button in the header switches between dark and light themes.
 
-The router speaks the OpenAI chat API. Any app or library that supports a custom `base_url`
-gets routing, verification and a cost limit by changing **one line**:
+## 7. OpenAI-compatible gateway
+
+The router speaks the OpenAI chat API. Any app or library that supports a custom `base_url` gets routing, verification and a cost limit by changing **one line**:
 
 ```python
 from openai import OpenAI
@@ -295,28 +316,61 @@ reply = client.chat.completions.create(
     extra_headers={"x-router-risk": "high"},  # optional routing hint
 )
 print(reply.model)                      # the model that really answered
-print(reply.model_extra["router"])      # why it was chosen, cost, escalations
+print(reply.model_extra["router"])      # why it was chosen, cost, escalations, checks
 ```
 
-A runnable version is in [`examples/openai_client_demo.py`](examples/openai_client_demo.py).
+A runnable version, including streaming, is in [`examples/openai_client_demo.py`](examples/openai_client_demo.py).
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /v1/chat/completions` | Routed, verified chat completion |
+| `POST /v1/chat/completions` | Routed, verified chat completion (`stream: true` supported) |
 | `GET /v1/models` | Lists the virtual `auto` model |
 
-**Routing hints** (optional headers): `x-router-risk` (`low`, `medium`, `high`),
-`x-router-category` (`extraction`, `summarization`, `reasoning`, `coding`, `tool_use`),
-`x-router-sensitive` (`true`/`false`).
+**Routing hints** (optional request headers):
 
-**Safety:** answers are returned only after verification passes, otherwise the client gets a
-`422 router_abstained` error (not a 5xx, so OpenAI SDKs do not retry and spend again). Each
-request has a hard limit (default $0.10 and 10 calls). `GATEWAY_MODE=live` requires
-`GATEWAY_API_KEY` to be set.
+| Header | Values | Effect |
+|---|---|---|
+| `x-router-risk` | `low`, `medium`, `high` | Sets the quality floor and whether an independent judge is required |
+| `x-router-category` | `extraction`, `summarization`, `reasoning`, `coding`, `tool_use` | Chooses which measured profile applies |
+| `x-router-sensitive` | `true`, `false` | Restricts the call to models approved for sensitive data |
+| `x-router-shadow` | `true`, `false` | Enables shadow mode (below) |
 
-Not supported yet: streaming and tool calls (both return a clear `400`).
+The response includes a `router` block: the model used, the routing mode and reason, total cost including rejected attempts, escalations, which checks passed, whether a judge was used, and any personal-data kinds detected.
 
-### Using real models
+### Safety rules
+
+- **Only verified answers are returned.** If nothing can be verified, the client gets `422 router_abstained`, not a 5xx, because OpenAI's SDKs retry 5xx errors automatically and would spend money again for the same refused call.
+- **Every request has a hard limit** (default $0.10 and 10 model calls).
+- **Live mode is locked by default.** `GATEWAY_MODE=live` refuses to run unless `GATEWAY_API_KEY` is set. Clients send that key as their normal OpenAI API key.
+- Errors use OpenAI's error format, so client libraries can parse them.
+
+### Verification order
+
+Checks run cheapest first and stop at the first failure:
+
+1. `non_empty`: the answer must contain text.
+2. `json`: valid JSON, when the client sent `response_format: json_object`.
+3. `python_syntax`: fenced Python code must parse (it is parsed, never executed).
+4. `arithmetic`: for a short prompt like "What is 17 × 23?", the answer's final number must equal the computed value. A match is **conclusive**, so the paid judge is skipped even at high risk. A wrong number is rejected for free.
+5. The independent judge, only when risk or missing evidence calls for it and nothing above proved the answer.
+
+### PII guardrail
+
+If a prompt contains personal data (email, phone number, credit card that passes the Luhn checksum, US SSN, Indian Aadhaar or PAN), the sensitive-data rule is forced on: only models approved for sensitive data are eligible, and if there are none the call fails closed. The response lists the *kinds* found, never the values, and prompts are never logged.
+
+### Shadow mode
+
+Add `x-router-shadow: true` to adopt the router with no risk. Your app keeps receiving the strongest model's answer, exactly as before, while the router runs alongside and `router.shadow` reports the model it would have used, whether its answer verified, both costs and `would_save_usd` (negative when the router would have cost more). Each comparison is logged and appears in the Savings tab. In live mode this runs both paths, so spend roughly doubles during the trial.
+
+### Streaming
+
+`stream: true` works. The router verifies the whole answer first, then streams it as standard server-sent events (`stream_options.include_usage` is honoured), so a client never sees an unverified draft. If nothing verifies, the client gets the normal JSON error instead of a broken stream.
+
+### Request history
+
+Every routed call is logged to a local SQLite file (`data/history.sqlite`, not committed) with the model, routing mode, cost, the cost the strongest model would have charged for the same answer, tokens, escalations and whether a judge ran. Prompts and answers are never stored. `GET /history/summary` and `GET /history/recent` serve it, and the Savings tab shows it. Savings include verification and rejected attempts, so the number can be negative.
+
+## 8. Using real models
 
 Real provider entries exist in [`models.json`](backend/app/registry/models.json) but are disabled, because prices must be verified against the provider's current pricing page first. Live mode on the API refuses to run, with a clear `409`, until a real model is enabled and its provider key is set.
 
@@ -347,7 +401,7 @@ Outputs go to `data/live_capability_profiles.json`, `data/live_profile_report.js
 
 Free tiers cost nothing in practice. The tools report a notional cost at list price so the economics stay visible. Free-tier content may be used by the provider, so never send sensitive data through them.
 
-## 7. Repository layout
+## 9. Repository layout
 
 ```
 agent-model-router/
@@ -357,19 +411,26 @@ agent-model-router/
 │   │   ├── registry/      model catalog + capability registry (Beta statistics)
 │   │   ├── router/        constraints, policy, cascade maths, decision engine
 │   │   ├── llm/           provider-agnostic client, simulated models, cost accounting
-│   │   ├── verification/  deterministic checks, judge, cheapest-first pipeline, outcome rules
+│   │   ├── verification/  free deterministic checks, judge, cheapest-first pipeline, outcome rules
+│   │   ├── guardrails/    PII detection
 │   │   ├── workflow/      budget, executor loop, multi-agent runner, traces
 │   │   ├── agents/        planner, worker, synthesizer definitions
+│   │   ├── gateway/       OpenAI-compatible endpoints, request/response translation, streaming
+│   │   ├── history/       SQLite request log and savings summary
 │   │   ├── api/           FastAPI routes, schemas, serializers, application factory
 │   │   ├── benchmark/     tasks, simulated world, strategies, statistics, CLI
 │   │   └── profiling/     live profiling, rate limiting, live routing trace
-│   └── tests/             160+ automated tests
-├── frontend/              React + TypeScript dashboard
+│   ├── tests/             360+ automated tests
+│   └── Dockerfile
+├── frontend/              React + TypeScript dashboard (Dockerfile included)
+├── examples/              OpenAI SDK demo (routing, streaming, error handling)
 ├── data/                  benchmark results, simulated and measured capability profiles
-└── docs/                  LOGIC.md, TECHNICAL.md, images
+├── docs/                  LOGIC.md, TECHNICAL.md, LIVE_VALIDATION.md, images
+├── .github/workflows/     CI: backend tests, frontend build, Docker smoke test
+└── docker-compose.yml     run dashboard and API with one command
 ```
 
-## 8. API
+## 10. API
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -377,20 +438,42 @@ agent-model-router/
 | GET | `/models` | Full catalog including disabled models and their prices |
 | POST | `/run` | Run the multi-agent workflow and return the complete trace |
 | GET | `/benchmark` | The latest saved benchmark results |
+| GET | `/history/summary` | Totals, savings against always-strongest, judge-skipped and escalation rates |
+| GET | `/history/recent` | The latest logged calls (numbers only, no prompts) |
+| POST | `/v1/chat/completions` | OpenAI-compatible routed completion, streaming supported |
+| GET | `/v1/models` | OpenAI-compatible model list |
 
 `POST /run` takes the task, a mode (simulated or live), a risk level, a task type, a sensitivity flag, budget limits and an optional dedicated judge, and returns the final answer plus, for every agent call: the model chosen, the routing mode and written reason, every candidate with its measured rate, lower bound and sample size, each attempt with its checks and cost, and the budget used. When a call was handed to a stronger model, `escalation_steps` states why: the check that failed, the judge that said so and its reason, and what the rejected attempt cost.
 
-## 9. Honest limitations
+## 11. Configuration
 
-- **The headline benchmark is simulated.** Skill tables and judge accuracy there are assumptions. The mechanism is validated; absolute numbers are not predictions for real models. The profiling and trace tools above replace those assumptions with measurements for the models you enable, and the measured numbers belong to that run, that task set and that date.
-- **Profiles are per task category, not per difficulty.** Averaging hard and easy tasks inside a category blurs the evidence. A difficulty signal is the most valuable next refinement.
+Settings are read from environment variables or `backend/.env` (never commit this file). See [`backend/.env.example`](backend/.env.example).
+
+| Variable | Meaning |
+|---|---|
+| `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Provider keys; set only the ones you use |
+| `JUDGE_MODEL` | Catalog model id for a dedicated judge; empty picks one automatically |
+| `CORS_ORIGINS` | Extra allowed browser origins, comma separated, no trailing slash (the deployed dashboard) |
+| `GATEWAY_MODE` | `mock` (free, simulated, default) or `live` (real providers, spends money) |
+| `GATEWAY_API_KEY` | Key that gateway clients send as their API key; required for live mode |
+| `GATEWAY_MAX_COST_USD` | Hard cost limit per gateway request (default 0.10) |
+| `GATEWAY_MAX_CALLS` | Hard model-call limit per gateway request (default 10) |
+| `ENVIRONMENT`, `LOG_LEVEL` | Runtime environment and log verbosity |
+
+## 12. Honest limitations
+
+- **The headline benchmark is simulated.** Skill tables and judge accuracy there are assumptions. The mechanism is validated; absolute numbers are not predictions for real models. The profiling and trace tools replace those assumptions with measurements for the models you enable, and the measured numbers belong to that run, that task set and that date.
+- **Profiles are per task category, not per difficulty,** and they are loaded at start-up: live traffic does not update them yet. A difficulty signal and online learning are the most valuable next refinements.
 - **Ground truth is cheap here and expensive in production.** The benchmark has exact answers. A real deployment needs labelled samples or a trusted evaluator to keep profiles fresh and to detect drift.
-- **The judge is a model of a judge.** Real judges have correlated blind spots with the models they grade, which is why the router prefers a judge from a different provider and why deterministic checks run first.
+- **The judge is a model of a judge.** Real judges have correlated blind spots with the models they grade, which is why the router prefers a judge from a different provider and why deterministic checks run first. In the gateway the judge sees only the last message of a conversation, and the arithmetic check covers only short, clearly worded calculations.
+- **Gateway scope.** Tool calls are not supported (they return a clear `400`). Streaming sends the answer after it is verified, so the first token is not fast. There is one shared gateway key, no per-client keys or rate limiting. Without a category header, requests are treated as `reasoning`.
+- **History is a local SQLite file.** On free hosting with an ephemeral disk it resets on redeploy. It is a log for the dashboard, not a database of record.
+- **PII detection is pattern-based.** It catches common formats with strict patterns and will miss names and free-text identifiers. It restricts routing; it does not redact.
 - **One seed, one task generator.** Results are repeated across random draws, but the task distribution itself is fixed.
-- **Not built yet:** per-agent ablation, exhaustive-versus-greedy budget allocation across agents, routing of the verifier role through the capability registry, parallel workers, and human approval for side-effecting tools.
+- **Not built yet:** difficulty-aware routing, a semantic cache, per-agent ablation, exhaustive-versus-greedy budget allocation across agents, routing of the verifier role through the capability registry, parallel workers, and human approval for side-effecting tools.
 
-## 10. Further reading
+## 13. Further reading
 
-- [`docs/LOGIC.md`](docs/LOGIC.md): a concrete scenario, the reasoning behind the approach, why it was chosen over the alternatives, and where each alternative still makes sense.
+- [`docs/LOGIC.md`](docs/LOGIC.md): how the router thinks: stages, capability maths, the cheap-first calculation, verification and what it does not do.
 - [`docs/LIVE_VALIDATION.md`](docs/LIVE_VALIDATION.md): the router on real models: why a cheaper model gets escalated, how judges compare, what verification really costs, where the simulated numbers came from and what to measure instead.
-- [`docs/TECHNICAL.md`](docs/TECHNICAL.md): stack, module internals, algorithms, API contract, evaluation methodology, testing, configuration, failure behaviour and how to extend the system.
+- [`docs/TECHNICAL.md`](docs/TECHNICAL.md): stack, module internals, API contract, configuration, testing, how to extend the system and known limits.
